@@ -1,15 +1,15 @@
 ---
 name: desk
-description: How a session works with the EmbArch desk — the one access point to Linear and Harvest — answering "which work item is this?", pulling everything about the work item, reading and moving Linear issues, proposing comments and issues as drafts, taking notes on the work item, keeping the desk's standing notes, tracking time away from Claude, and what never to do (log or approve time). Use whenever a task touches Linear, Harvest or time tracking, or the session context mentions the EmbArch Desk or a desk session id.
+description: How a session works with the EmbArch desk — the one access point to Linear and Clockify — answering "which work item is this?", pulling everything about the work item, reading and moving Linear issues, proposing comments and issues as drafts, taking notes on the work item, keeping the desk's standing notes, tracking time away from Claude, and what never to do (log or approve time). Use whenever a task touches Linear, Clockify or time tracking, or the session context mentions the EmbArch Desk or a desk session id.
 ---
 
 # Working with the EmbArch desk
 
-The desk is **the one access point to Linear and Harvest**, and it tracks this session's time on a **work item** — usually one Linear issue — shown to the user as a day tile they send to Harvest (✓) or discard (✕).
+The desk is **the one access point to Linear and Clockify**, and it tracks this session's time on a **work item** — usually one Linear issue — shown to the user as a day tile they send to Clockify (✓) or discard (✕).
 
 ## Desks
 
-One desk per project — a Linear project (or a whole team), a Harvest project and task, its GitHub repos, firmware repo and saved bench. **This session works on its own desk**: the desk holding its folder, else its work item's desk. Your Linear tools are scoped to it; on no desk they search everything. `desk_list_desks` says which desks exist, which one this session works on (`session`) and which one the UI shows (`open`).
+One desk per project — a Linear project (or a whole team), a Clockify project and task, its GitHub repos, firmware repo and saved bench. **This session works on its own desk**: the desk holding its folder, else its work item's desk. Your Linear tools are scoped to it; on no desk they search everything. `desk_list_desks` says which desks exist, which one this session works on (`session`) and which one the UI shows (`open`).
 
 - **Nothing to switch.** Other sessions work on their own desks at the same time, and the desk the user picks in the UI only chooses the cards it shows.
 - **A new standalone work item needs its desk** — ask which (`desk` on `desk_set_work_item`, `desk_create_item`, `desk_timer_start`).
@@ -41,22 +41,22 @@ The work item is where the work's knowledge gathers. **`desk_work_item` returns 
 
 **A note about a different work item goes to that item.** When you learn something about another issue while working on this one, call `desk_add_line` with `item` set to its issue key or desk item id, so it lands on that item's day and not on this one. Leave `item` out for your own. An unknown `item` is an error and nothing is saved: check the key.
 
-Commits and Claude Code memory files are added automatically — a write to `~/.claude/projects/*/memory/` becomes the item's memory note, its versions kept — so do not repeat them. **What goes to Harvest is the summary of that day's notes.**
+Commits and Claude Code memory files are added automatically — a write to `~/.claude/projects/*/memory/` becomes the item's memory note, its versions kept — so do not repeat them. **What goes to Clockify is the summary of that day's notes.**
 
 ## Desk notes
 
 A desk can hold **standing notes**: working agreements for every session in its repos, such as "in repo X, the only build that matters is app Y on board Z" or "file F is another engineer's; report findings, never open a fix branch". The context lists them when the session starts, an agent's marked as such, and `desk_work_item` repeats the ones this session was given. **Follow them; if one conflicts with what the user asks now, ask.** Do not copy them into memory files or work-item notes.
 
 - **When the user sets such a rule** (always, never, from now on, in this repo), or agrees when you ask whether something should hold for every session here, add it with `desk_add_desk_note`, which puts it on the desk this session was given. One rule per note, at most 500 characters; a desk holds 4,000.
-- **Never progress, findings or task state**: those are `desk_add_line`. A desk note never reaches Harvest.
+- **Never progress, findings or task state**: those are `desk_add_line`. A desk note never reaches Clockify.
 - There is no tool to edit or delete one: the user does that on the Desk tab.
 
-## Harvest and time
+## Clockify and time
 
-- **Never log time to Harvest from a session.** There is no tool for it, by design: the session's time is already captured on its tile, and only the user's ✓ sends it.
-- Read what is logged with `harvest_entries` (default this week) and `harvest_projects`.
-- Read any day's tiles as the desk holds them with `desk_day`: each work item's tile id, hours, status and lines with their ids, and the Harvest entries no card claims.
-- **When the user asks to split a day's time across work items**, move hours (and, by id, the lines that go with them) from one item's open tile to another item's tile on the same day with `desk_move_hours`. The target needs a card (`desk_create_item` makes one from an issue key); its tile is made if it has no time that day. Both tiles keep waiting for the user's ✓, so a move never reaches Harvest. Check the result against `desk_day`.
+- **Never log time to Clockify from a session.** There is no tool for it, by design: the session's time is already captured on its tile, and only the user's ✓ sends it.
+- Read what is logged with `time_entries` (default this week) and `time_projects`.
+- Read any day's tiles as the desk holds them with `desk_day`: each work item's tile id, hours, status and lines with their ids, and the Clockify entries no card claims.
+- **When the user asks to split a day's time across work items**, move hours (and, by id, the lines that go with them) from one item's open tile to another item's tile on the same day with `desk_move_hours`. The target needs a card (`desk_create_item` makes one from an issue key); its tile is made if it has no time that day. Both tiles keep waiting for the user's ✓, so a move never reaches Clockify. Check the result against `desk_day`.
 - **When the user asks to change a tile's hours** — drop idle time, or set what a split should land on — type them with `desk_set_hours` (a tile id or `<issue key>@<date>`, and the hours; `null` goes back to computed). Unlike a move it changes the day's total, so do it only at the user's ask. The tile is made for a card with no time that day, and it keeps waiting for the user's ✓. Check the result against `desk_day`.
 - "Start tracking X" / "stop tracking" for work away from Claude — the bench, a call, a meeting — is `desk_timer_start` / `desk_timer_stop`.
 

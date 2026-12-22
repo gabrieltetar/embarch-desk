@@ -1,22 +1,11 @@
-//! The desk's HTTP surface, for three callers: the plugin's hooks,
-//! `embarch-ui` (which proxies the Desk tab's calls) and the desk's own MCP
-//! server. Every route but `/health` wants the desk token as a bearer; the
-//! browser never reaches this port directly, so a page on some other site
-//! cannot make the desk write to Linear or Harvest as the user. The one
-//! exception is Linear's sign-in coming back to `/oauth/linear/callback`
-//! (decision 68), which acts only on a state the desk itself handed out.
-//!
-//! Writes come in two kinds (proposal decision 15): a status move goes
-//! straight through — an issue's status, a tile's ✓ — and anything carrying
-//! prose is a draft the user sees first. Claude drafts; nothing here sends a
-//! draft on its own.
 
 use crate::claude;
 use crate::connectors::Connectors;
 use crate::db::Db;
 use crate::events::{self, HookEvent};
-use crate::store::{self, Days, HarvestTarget, LocalDays, MailboxEntry, PendingLaunch, RealGit, State, TakeError, TileStatus};
-use crate::{brief, draftedit, github, harvest, linear, linear_mcp, localrepo, mcpreg, refs, uri};
+use crate::store::{self, Days, LocalDays, TimeTarget, MailboxEntry, PendingLaunch, RealGit, State, TakeError, TileStatus};
+use crate::clockify as tracker;
+use crate::{brief, draftedit, github, linear, linear_mcp, localrepo, mcpreg, refs, uri};
 use axum::extract::{Path, Query, State as Ax};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -43,8 +32,8 @@ pub struct App {
 #[derive(Default)]
 pub struct Cache {
     pub connectors: Vec<Value>,
-    pub harvest_targets: Option<(i64, Vec<harvest::Target>)>,
-    pub harvest_recent: Option<(i64, Vec<Value>)>,
+    pub time_targets: Option<(i64, Vec<tracker::Target>)>,
+    pub time_recent: Option<(i64, Vec<Value>)>,
     pub pr_checked: HashMap<String, i64>,
     pub last_status_ms: i64,
     pub logged_fetched: HashMap<String, i64>,
@@ -156,7 +145,7 @@ pub fn router(app: Shared) -> Router {
         .route("/tiles/{id}/fold", post(fold_tile))
         .route("/tiles/{id}/move", post(move_tile))
         .route("/tiles/{id}/hours", post(set_tile_hours))
-        .route("/harvest/targets", get(harvest_targets))
+        .route("/time/targets", get(time_targets))
         .route("/connectors", get(list_connectors).post(add_connector))
         .route("/connectors/{kind}/{label}", delete(remove_connector))
         .route("/linear/signin", post(start_linear_signin))
@@ -177,7 +166,7 @@ pub fn router(app: Shared) -> Router {
         .route("/drafts/{id}/revise", post(revise_draft))
         .route("/drafts/{id}/send", post(send_draft))
         .route("/drafts/{id}/discard", post(discard_draft))
-        .route("/harvest/entries", post(harvest_entries))
+        .route("/time/entries", post(time_entries))
         .route("/timer/start", post(timer_start))
         .route("/timer/stop", post(timer_stop))
         .route("/desks", get(list_desks).post(put_desk))
@@ -190,7 +179,7 @@ pub fn router(app: Shared) -> Router {
         .route("/linear/teams", get(linear_teams))
         .route("/github/repos", get(github_repos))
         .route("/github/pr-threads", post(github_pr_threads))
-        .route("/harvest/entry/{account}/{id}", axum::routing::patch(edit_entry).delete(remove_entry))
+        .route("/time/entry/{workspace}/{id}", axum::routing::patch(edit_entry).delete(remove_entry))
         .route("/pickup", get(pickup))
         .route("/promptu", get(promptu_desk))
         .route("/promptu/sheet", get(promptu_sheet))
@@ -263,7 +252,6 @@ fn tile_json(st: &State, item_id: &str, date: &str) -> Value {
     let t = st.tiles.get(&id);
     let captured = seconds as f64 / 3600.0;
     let logged = st.logged_hours(item_id, date);
-    // Only what Harvest doesn't already hold (41); a folded tile's frozen gap as it is (60).
     let computed = st.computed_hours(item_id, date);
     let override_hours = t.and_then(|t| t.hours_override);
     // Its own lines and those of the tiles folded into it, as the polish
@@ -281,8 +269,8 @@ fn tile_json(st: &State, item_id: &str, date: &str) -> Value {
         "logged_hours": (logged * 100.0).round() / 100.0,
         "lines": lines_json(&lines),
         "note": t.and_then(|t| t.note.clone()),
-        "harvest": st.tile_target(item_id, date).0,
-        "harvest_from_desk": st.tile_target(item_id, date).1,
+        "target": st.tile_target(item_id, date).0,
+        "target_from_desk": st.tile_target(item_id, date).1,
         "status": t.map(|t| t.status.clone()).unwrap_or_default(),
         "covered": override_hours.is_none() && logged > 0.0 && computed == 0.0,
         "folded_into": t.and_then(|t| t.folded_into.clone()),
@@ -290,9 +278,6 @@ fn tile_json(st: &State, item_id: &str, date: &str) -> Value {
     })
 }
 
-/// An approved tile's continuation (decision 64), in the shape of a waiting
-/// tile: its hours are what ✓ adds to the entry, `logged_hours` what the
-/// item already has in Harvest that day, its lines those taken since the ✓.
 fn more_json(st: &State, item_id: &str, date: &str, m: &store::More) -> Value {
     let id = format!("{item_id}@{date}");
     let t = &st.tiles[&id];
@@ -305,13 +290,13 @@ fn more_json(st: &State, item_id: &str, date: &str, m: &store::More) -> Value {
         "hours": m.hours,
         "computed_hours": m.computed_hours,
         "captured_hours": (m.seconds as f64 / 36.0).round() / 100.0,
-        "logged_hours": (st.harvest_hours(item_id, date) * 100.0).round() / 100.0,
+        "logged_hours": (st.tracked_hours(item_id, date) * 100.0).round() / 100.0,
         "entry_hours": m.entry_hours,
         "lines": lines_json(&lines),
         "note": t.more_note.clone(),
         "sent_note": t.note.clone(),
-        "harvest": st.tile_target(item_id, date).0,
-        "harvest_from_desk": st.tile_target(item_id, date).1,
+        "target": st.tile_target(item_id, date).0,
+        "target_from_desk": st.tile_target(item_id, date).1,
         "status": t.status.clone(),
         "covered": false,
         "folded_into": null,
@@ -319,9 +304,6 @@ fn more_json(st: &State, item_id: &str, date: &str, m: &store::More) -> Value {
     })
 }
 
-/// A tile with nothing left to send: Harvest already holds at least the
-/// time it captured, and nobody set its hours by hand. It closes itself
-/// (decision 57) and opens again if the entries covering it go.
 fn covered(st: &State, item_id: &str, date: &str) -> bool {
     tile_json(st, item_id, date)["covered"] == true
 }
@@ -1050,7 +1032,7 @@ async fn session_unline(Ax(app): Ax<Shared>, Path((sid, nid)): Path<(String, Str
             st.remove_session_line(&sid, &nid, now).map_err(|e| match e {
                 store::UnlineError::NoSuchLine => missing(format!("no line {nid:?} on any tile of this desk")),
                 store::UnlineError::NotYours => ApiError(StatusCode::FORBIDDEN, "that line was written by another session, or by the user; only the session that wrote a line takes it back".into()),
-                store::UnlineError::Sent => bad("that line's tile is already sent to Harvest, folded or discarded, so the line is part of a record and stays; add a correcting line instead"),
+                store::UnlineError::Sent => bad("that line's tile is already sent to Clockify, folded or discarded, so the line is part of a record and stays; add a correcting line instead"),
             })
         } else {
             Err(missing("the desk has not seen this session"))
@@ -1097,7 +1079,7 @@ fn split_tile_id(id: &str) -> Result<(String, String), ApiError> {
 
 fn require_open(st: &State, id: &str) -> Result<(), ApiError> {
     match st.tiles.get(id).map(|t| t.status.clone()) {
-        Some(TileStatus::Approved) => Err(bad("this tile is already in Harvest")),
+        Some(TileStatus::Approved) => Err(bad("this tile is already in Clockify")),
         Some(TileStatus::Discarded) => Err(bad("this tile was discarded")),
         Some(TileStatus::Folded) => Err(bad("this tile was folded into a later one")),
         _ => Ok(()),
@@ -1134,7 +1116,7 @@ struct TilePatch {
     #[serde(default, deserialize_with = "some_or_null")]
     hours: Option<Option<f64>>,
     #[serde(default)]
-    harvest: Option<HarvestTarget>,
+    target: Option<TimeTarget>,
 }
 
 fn some_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
@@ -1168,48 +1150,48 @@ async fn patch_tile(Ax(app): Ax<Shared>, Path(id): Path<String>, Json(b): Json<T
         if let Some(h) = b.hours {
             t.hours_override = h;
         }
-        if let Some(h) = b.harvest {
-            t.harvest = Some(h);
+        if let Some(h) = b.target {
+            t.target = Some(h);
         }
         Ok(())
     })?;
     Ok(Json(app.db.read(|st| tile_json(st, &item, &date))))
 }
 
-async fn cached_targets(app: &App) -> Result<Vec<harvest::Target>, ApiError> {
+async fn cached_targets(app: &App) -> Result<Vec<tracker::Target>, ApiError> {
     let now = now_ms();
-    if let Some((at, t)) = &app.cache.lock().expect("cache").harvest_targets {
+    if let Some((at, t)) = &app.cache.lock().expect("cache").time_targets {
         if now - at < 10 * 60_000 {
             return Ok(t.clone());
         }
     }
     let conns = Connectors::load()?;
-    if conns.harvest.is_empty() {
-        return Err(bad("no Harvest account is connected; add a Harvest token on the Desk tab first"));
+    if conns.clockify.is_empty() {
+        return Err(bad("no Clockify account is connected; add a Clockify API key on the Desk tab first"));
     }
-    let t = harvest::targets(&conns.harvest).await?;
-    app.cache.lock().expect("cache").harvest_targets = Some((now, t.clone()));
+    let t = tracker::targets(&conns.clockify).await?;
+    app.cache.lock().expect("cache").time_targets = Some((now, t.clone()));
     Ok(t)
 }
 
 async fn cached_recent(app: &App) -> Vec<Value> {
     let now = now_ms();
-    if let Some((at, r)) = &app.cache.lock().expect("cache").harvest_recent {
+    if let Some((at, r)) = &app.cache.lock().expect("cache").time_recent {
         if now - at < 10 * 60_000 {
             return r.clone();
         }
     }
     let Ok(conns) = Connectors::load() else { return vec![] };
-    let r = harvest::recent_entries(&conns.harvest, 45).await.map(|e| e.entries).unwrap_or_default();
-    app.cache.lock().expect("cache").harvest_recent = Some((now, r.clone()));
+    let r = tracker::recent_entries(&conns.clockify, 45).await.map(|e| e.entries).unwrap_or_default();
+    app.cache.lock().expect("cache").time_recent = Some((now, r.clone()));
     r
 }
 
-async fn harvest_targets(Ax(app): Ax<Shared>) -> ApiResult {
+async fn time_targets(Ax(app): Ax<Shared>) -> ApiResult {
     Ok(Json(json!({ "targets": cached_targets(&app).await? })))
 }
 
-pub fn polish_prompt(item_label: &str, date: &str, hours: f64, lines: &[store::Line], targets: &[harvest::Target], recent: &[Value]) -> String {
+pub fn polish_prompt(item_label: &str, date: &str, hours: f64, lines: &[store::Line], targets: &[tracker::Target], recent: &[Value]) -> String {
     let mut p = format!(
         "Work item: {item_label}\nDate: {date}, about {hours:.2} hours.\n\nWhat was done, from the day's notes \
          (commits, milestones, findings, decisions, handoffs, to-dos, and the memory files the sessions kept):\n"
@@ -1242,11 +1224,16 @@ pub fn polish_prompt(item_label: &str, date: &str, hours: f64, lines: &[store::L
         );
         return p;
     }
-    p.push_str("\nHarvest projects and tasks this person can log to (account_id / project_id / task_id: client / project / task):\n");
+    p.push_str("\nClockify projects and tasks this person can log to (workspace_id / project_id / task_id, - for no task: client / project / task):\n");
     for t in targets.iter().take(80) {
         p.push_str(&format!(
             "- {} / {} / {}: {} / {} / {}\n",
-            t.account_id, t.project_id, t.task_id, t.client_name, t.project_name, t.task_name
+            t.workspace_id,
+            t.project_id,
+            t.task_id.as_deref().unwrap_or("-"),
+            t.client_name,
+            t.project_name,
+            if t.task_name.is_empty() { "no task" } else { t.task_name.as_str() }
         ));
     }
     if !recent.is_empty() {
@@ -1254,7 +1241,9 @@ pub fn polish_prompt(item_label: &str, date: &str, hours: f64, lines: &[store::L
         for e in recent.iter().take(40) {
             p.push_str(&format!(
                 "- {} / {} / {}: {}\n",
-                e["account_id"], e["project_id"], e["task_id"],
+                e["workspace_id"].as_str().unwrap_or("-"),
+                e["project_id"].as_str().unwrap_or("-"),
+                e["task_id"].as_str().unwrap_or("-"),
                 e["notes"].as_str().unwrap_or("").chars().take(140).collect::<String>()
             ));
         }
@@ -1262,16 +1251,13 @@ pub fn polish_prompt(item_label: &str, date: &str, hours: f64, lines: &[store::L
     p.push_str(
         "\nWrite `note`: one or two plain sentences in the past tense saying what was done, the way a \
          consultant writes a timesheet line — concrete, no filler, no hype. Start with the issue key \
-         when there is one. Pick the account_id, project_id and task_id the time belongs to, from the \
-         list only. Reply with exactly one JSON object: \
-         {\"note\": \"...\", \"account_id\": 0, \"project_id\": 0, \"task_id\": 0}",
+         when there is one. Pick the workspace_id, project_id and task_id the time belongs to, from the \
+         list only, with task_id null for a row whose task is -. Reply with exactly one JSON object: \
+         {\"note\": \"...\", \"workspace_id\": \"...\", \"project_id\": \"...\", \"task_id\": null}",
     );
     p
 }
 
-/// Opening a tile turns that day's notes into one Harvest note and guesses
-/// where the time goes — one `claude -p` call per tile (decision 13; what
-/// goes to Harvest is the summary of the day's notes, chat-desk proposal 43).
 async fn polish_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
     let (item, date) = split_tile_id(&id)?;
     let (label, hours, lines, more) = app.db.read(|st| {
@@ -1290,9 +1276,6 @@ async fn polish_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
         Ok::<_, ApiError>((label, hours, lines, more))
     })?;
     let (desk_target, _) = app.db.read(|st| st.tile_target(&item, &date));
-    // A desk names its Harvest project and task (decision 10 of the open-desk
-    // proposal): Claude drafts only the note, and no targets are fetched. A
-    // continuation's entry has its project already.
     let (targets, recent) = if desk_target.is_some() || more {
         (vec![], vec![])
     } else {
@@ -1300,7 +1283,7 @@ async fn polish_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
     };
     let prompt = polish_prompt(&label, &date, hours, &lines, &targets, &recent);
     let reply = claude::ask(
-        "You write Harvest timesheet notes and choose the Harvest project and task time belongs to. Reply with one JSON object and nothing else.",
+        "You write Clockify timesheet notes and choose the Clockify project and task time belongs to. Reply with one JSON object and nothing else.",
         &prompt,
         &app.model,
     )
@@ -1308,9 +1291,11 @@ async fn polish_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
     let v = claude::first_json_object(&reply).ok_or_else(|| ApiError(StatusCode::BAD_GATEWAY, format!("Claude replied without JSON: {reply}")))?;
     let note = v["note"].as_str().unwrap_or_default().trim().to_string();
     let pick = targets.iter().find(|t| {
-        Some(t.account_id) == v["account_id"].as_u64()
-            && Some(t.project_id) == v["project_id"].as_u64()
-            && Some(t.task_id) == v["task_id"].as_u64()
+        t.is(
+            v["workspace_id"].as_str().unwrap_or_default(),
+            v["project_id"].as_str().unwrap_or_default(),
+            v["task_id"].as_str().filter(|x| !x.is_empty() && *x != "-"),
+        )
     });
     app.db.write(|st| {
         let t = st.tile_mut(&item, &date);
@@ -1324,19 +1309,12 @@ async fn polish_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
             t.note = Some(note.clone());
         }
         if let Some(p) = pick {
-            t.harvest = Some(HarvestTarget {
-                account_id: p.account_id,
-                project_id: p.project_id,
-                task_id: p.task_id,
-                label: format!("{} / {} / {}", p.client_name, p.project_name, p.task_name),
-            });
+            t.target = Some(p.time_target());
         }
     });
     Ok(Json(app.db.read(|st| tile_json(st, &item, &date))))
 }
 
-/// The Harvest note when nobody wrote one: the lines the dialog shows, the
-/// tile's own and those of the tiles folded into it, oldest first.
 fn approve_fallback_note(st: &State, item_id: &str, date: &str) -> String {
     let t = st.tiles.get(&format!("{item_id}@{date}"));
     let mut lines: Vec<&store::Line> = t.into_iter().chain(st.folded_into(item_id, date)).flat_map(|t| t.lines.iter()).collect();
@@ -1351,13 +1329,8 @@ fn gap_moved_under_override(before: f64, after: f64, typed: Option<f64>) -> bool
     typed.is_some() && (before - after).abs() > 0.005
 }
 
-/// How long a past day's Harvest entries are trusted before the sync loop
-/// reads that day again (decision 62) [chosen].
 const PAST_DAY_REFRESH_MS: i64 = 10 * 60_000;
 
-/// The earlier days with a waiting tile whose Harvest read is older than
-/// `PAST_DAY_REFRESH_MS`: one per distinct day, never one per tile, so a
-/// pass makes at most one read per such day.
 fn past_days_due(st: &State, fetched: &HashMap<String, i64>, today: &str, now: i64) -> Vec<String> {
     let mut days: Vec<String> = st
         .tile_keys()
@@ -1371,40 +1344,34 @@ fn past_days_due(st: &State, fetched: &HashMap<String, i64>, today: &str, now: i
     days
 }
 
-/// ✓: the tile becomes a Harvest time entry. The human's alone — no MCP
-/// tool reaches this route.
 async fn approve_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
     let (item, date) = split_tile_id(&id)?;
     if app.db.read(|st| require_waiting(st, &id))? {
         return approve_more(&app, &id, &item, &date).await;
     }
-    // Re-read the tile's day before computing what to send (decision 62): an
-    // entry typed into Harvest since the day was last read would otherwise
-    // be sent twice. A failed read falls back to what is stored.
     let before = app.db.read(|st| {
         require_open(st, &id)?;
         Ok::<_, ApiError>((tile_json(st, &item, &date)["computed_hours"].as_f64().unwrap_or(0.0), st.tiles.get(&id).and_then(|t| t.hours_override)))
     })?;
     if let Err(e) = refresh_logged(&app, &date).await {
-        tracing::warn!("re-reading Harvest for {date} before the entry: {e:#}");
+        tracing::warn!("re-reading Clockify for {date} before the entry: {e:#}");
     }
-    let (target, note, hours, seconds, reference) = app.db.read(|st| {
+    let (target, note, hours, seconds, issue_key, first_ms) = app.db.read(|st| {
         require_open(st, &id)?;
         let t = st.tiles.get(&id);
-        let target = st.tile_target(&item, &date).0.ok_or_else(|| bad("pick a Harvest project and task first, or Polish to have Claude guess one"))?;
+        let target = st.tile_target(&item, &date).0.ok_or_else(|| bad("pick a Clockify project first, or Polish to have Claude guess one"))?;
         let note = t
             .and_then(|t| t.note.clone())
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| approve_fallback_note(st, &item, &date));
         let j = tile_json(st, &item, &date);
-        // The entry links its item's Linear issue, as Linear's integration does (decision 63).
-        let reference = st.items.get(&item).and_then(|i| i.issue.as_ref()).and_then(|i| harvest::linear_reference(&i.key, &i.url));
-        Ok::<_, ApiError>((target, note, j["hours"].as_f64().unwrap_or(0.0), j["seconds"].as_i64().unwrap_or(0), reference))
+        let issue_key = st.items.get(&item).and_then(|i| i.issue.as_ref()).map(|i| i.key.clone());
+        Ok::<_, ApiError>((target, note, j["hours"].as_f64().unwrap_or(0.0), j["seconds"].as_i64().unwrap_or(0), issue_key, st.first_activity_ms(&item, &date)))
     })?;
     let after = app.db.read(|st| tile_json(st, &item, &date)["computed_hours"].as_f64().unwrap_or(0.0));
     if gap_moved_under_override(before.0, after, before.1) {
         return Err(bad(format!(
-            "Harvest changed for {date} since this tile was read: the gap is now {after:.2} h, was {:.2} h, and you typed {:.2} h; check the hours and press send again",
+            "Clockify changed for {date} since this tile was read: the gap is now {after:.2} h, was {:.2} h, and you typed {:.2} h; check the hours and press send again",
             before.0,
             before.1.unwrap_or(0.0)
         )));
@@ -1413,31 +1380,30 @@ async fn approve_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult 
         return Err(bad("this tile has no time; set its hours before sending it"));
     }
     let conns = Connectors::load()?;
-    let entry = harvest::create_entry(&conns.harvest, target.account_id, target.project_id, target.task_id, &date, hours, &note, reference.as_ref()).await?;
     let now = now_ms();
+    let start = tracker::entry_start_ms(first_ms, tracker::day_bounds_ms(&date)?, hours, now);
+    let description = tracker::description(&note, issue_key.as_deref());
+    let entry = tracker::create_entry(&conns.clockify, &target, start, hours, &description).await?;
     app.db.write(|st| {
         let t = st.tile_mut(&item, &date);
         t.status = TileStatus::Approved;
-        t.harvest_entry_id = Some(entry);
+        t.entry_id = Some(entry.clone());
         t.acted_ms = Some(now);
         t.final_seconds = Some(seconds);
-        t.note = Some(note);
+        t.note = Some(description);
         t.sent_hours = Some(hours);
     });
     settle_after_send(&app, &item, &date).await;
-    Ok(Json(json!({ "harvest_entry_id": entry, "hours": hours })))
+    Ok(Json(json!({ "entry_id": entry, "hours": hours })))
 }
 
-/// Read the day back after a ✓ and keep what Harvest holds for the item, so
-/// a continuation proposes only what was not typed into Harvest since
-/// (decision 64). A failed read keeps the sent hours as the mark.
 async fn settle_after_send(app: &App, item: &str, date: &str) {
     if let Err(e) = refresh_logged(app, date).await {
-        tracing::warn!("re-reading Harvest after the entry: {e:#}");
+        tracing::warn!("re-reading Clockify after the entry: {e:#}");
     }
     app.db.write(|st| {
-        let h = st.harvest_hours(item, date);
-        st.tile_mut(item, date).harvest_at_send = Some(h);
+        let h = st.tracked_hours(item, date);
+        st.tile_mut(item, date).logged_at_send = Some(h);
     });
 }
 
@@ -1450,19 +1416,19 @@ async fn approve_more(app: &App, id: &str, item: &str, date: &str) -> ApiResult 
         (j["computed_hours"].as_f64().unwrap_or(0.0), st.tiles.get(id).and_then(|t| t.more_hours))
     });
     if let Err(e) = refresh_logged(app, date).await {
-        tracing::warn!("re-reading Harvest for {date} before the entry: {e:#}");
+        tracing::warn!("re-reading Clockify for {date} before the entry: {e:#}");
     }
-    let (account, entry, added, total, note, seconds) = app.db.read(|st| {
+    let (workspace, entry, added, total, note, seconds) = app.db.read(|st| {
         if !require_waiting(st, id)? {
             return Err(bad("this tile has no time since it was sent"));
         }
         let t = &st.tiles[id];
-        let entry = t.harvest_entry_id.ok_or_else(|| bad("this tile's Harvest entry is unknown"))?;
-        let account = st
+        let entry = t.entry_id.clone().ok_or_else(|| bad("this tile's Clockify entry is unknown: it was sent before the desk moved to Clockify"))?;
+        let workspace = st
             .own_entry(item, date)
-            .map(|e| e.account_id)
-            .or(st.tile_target(item, date).0.map(|h| h.account_id))
-            .ok_or_else(|| bad("this tile's Harvest account is unknown"))?;
+            .map(|e| e.workspace_id.clone())
+            .or(st.tile_target(item, date).0.map(|h| h.workspace_id))
+            .ok_or_else(|| bad("this tile's Clockify workspace is unknown"))?;
         let j = tile_json(st, item, date);
         let added = j["hours"].as_f64().unwrap_or(0.0);
         let total = ((j["entry_hours"].as_f64().unwrap_or(0.0) + added) * 100.0).round() / 100.0;
@@ -1471,12 +1437,14 @@ async fn approve_more(app: &App, id: &str, item: &str, date: &str) -> ApiResult 
             let sent = t.note.clone().unwrap_or_default();
             [sent.as_str()].into_iter().chain(new).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("; ")
         });
-        Ok::<_, ApiError>((account, entry, added, total, note, st.live_seconds(item, date)))
+        let issue_key = st.items.get(item).and_then(|i| i.issue.as_ref()).map(|i| i.key.clone());
+        let note = tracker::description(&note, issue_key.as_deref());
+        Ok::<_, ApiError>((workspace, entry, added, total, note, st.live_seconds(item, date)))
     })?;
     let after = app.db.read(|st| tile_json(st, item, date)["computed_hours"].as_f64().unwrap_or(0.0));
     if gap_moved_under_override(before.0, after, before.1) {
         return Err(bad(format!(
-            "Harvest changed for {date} since this tile was read: the time since the ✓ is now {after:.2} h, was {:.2} h, and you typed {:.2} h; check the hours and press send again",
+            "Clockify changed for {date} since this tile was read: the time since the ✓ is now {after:.2} h, was {:.2} h, and you typed {:.2} h; check the hours and press send again",
             before.0,
             before.1.unwrap_or(0.0)
         )));
@@ -1488,7 +1456,7 @@ async fn approve_more(app: &App, id: &str, item: &str, date: &str) -> ApiResult 
         return Err(bad(format!("the entry would hold {total:.2} h, more than a day")));
     }
     let conns = Connectors::load()?;
-    harvest::update_entry(&conns.harvest, account, entry, Some(total), Some(&note)).await?;
+    tracker::update_entry(&conns.clockify, &workspace, &entry, Some(total), Some(&note)).await?;
     let now = now_ms();
     app.db.write(|st| {
         let t = st.tile_mut(item, date);
@@ -1500,7 +1468,7 @@ async fn approve_more(app: &App, id: &str, item: &str, date: &str) -> ApiResult 
         t.more_note = None;
     });
     settle_after_send(app, item, date).await;
-    Ok(Json(json!({ "harvest_entry_id": entry, "hours": added, "entry_hours": total })))
+    Ok(Json(json!({ "entry_id": entry, "hours": added, "entry_hours": total })))
 }
 
 async fn discard_tile(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
@@ -1533,8 +1501,6 @@ struct FoldBody {
     into: String,
 }
 
-/// Fold a tile into a later one of the same item (decision 58): one Harvest
-/// entry, dated the later day, carries both.
 async fn fold_tile(Ax(app): Ax<Shared>, Path(id): Path<String>, Json(b): Json<FoldBody>) -> ApiResult {
     let (item, date) = split_tile_id(&id)?;
     let now = now_ms();
@@ -1606,7 +1572,7 @@ async fn list_connectors(Ax(app): Ax<Shared>) -> ApiResult {
     let conns = Connectors::load()?;
     let labels: Value = json!({
         "linear": conns.linear.iter().map(|a| &a.label).collect::<Vec<_>>(),
-        "harvest": conns.harvest.iter().map(|a| &a.label).collect::<Vec<_>>(),
+        "clockify": conns.clockify.iter().map(|a| &a.label).collect::<Vec<_>>(),
         "github": conns.github.iter().map(|a| &a.label).collect::<Vec<_>>(),
     });
     let status = app.cache.lock().expect("cache").connectors.clone();
@@ -1623,9 +1589,7 @@ struct AddConnector {
 async fn check_one(kind: &str, acct: &crate::connectors::Account) -> Value {
     let r: anyhow::Result<String> = match kind {
         "linear" => linear::whoami(acct).await,
-        "harvest" => harvest::accounts(std::slice::from_ref(acct))
-            .await
-            .map(|v| v.iter().map(|(_, a)| a.name.clone()).collect::<Vec<_>>().join(", ")),
+        "clockify" => tracker::whoami(acct).await,
         "github" => github::whoami(acct).await,
         _ => Err(anyhow::anyhow!("unknown kind")),
     };
@@ -1806,12 +1770,6 @@ async fn put_ignore(Ax(app): Ax<Shared>, Json(b): Json<IgnoreBody>) -> ApiResult
     Ok(Json(json!({ "paths": paths })))
 }
 
-// ---------------------------------------------------------------- Linear and Harvest for agents
-//
-// The one access point (decisions 29-32): agents read Linear and Harvest
-// through these routes instead of the hosted MCP servers, on the desk's own
-// tokens, and write under the tab's rules — a status move goes through, prose
-// becomes a draft, time becomes a tile line and never an entry.
 
 fn linear_accounts() -> Result<Vec<crate::connectors::Account>, ApiError> {
     let c = Connectors::load()?;
@@ -2509,12 +2467,10 @@ struct EntriesBody {
     to: Option<String>,
 }
 
-/// Harvest, read-only for agents: entries already logged. Time goes in as
-/// tile lines and leaves on the user's ✓ (decision 10).
-async fn harvest_entries(Json(b): Json<EntriesBody>) -> ApiResult {
+async fn time_entries(Json(b): Json<EntriesBody>) -> ApiResult {
     let conns = Connectors::load()?;
-    if conns.harvest.is_empty() {
-        return Err(bad("no Harvest account is connected"));
+    if conns.clockify.is_empty() {
+        return Err(bad("no Clockify account is connected"));
     }
     let today = chrono::Local::now().date_naive();
     let monday = today - chrono::Duration::days(chrono::Datelike::weekday(&today).num_days_from_monday() as i64);
@@ -2525,14 +2481,17 @@ async fn harvest_entries(Json(b): Json<EntriesBody>) -> ApiResult {
             return Err(bad(format!("{d} is not a YYYY-MM-DD date")));
         }
     }
-    let read = harvest::entries_between(&conns.harvest, &from, &to).await?;
+    if from > to {
+        return Err(bad(format!("from {from} is after to {to}")));
+    }
+    let read = tracker::entries_between(&conns.clockify, &from, &to).await?;
     let (entries, truncated) = (read.entries, read.truncated);
     let total: f64 = entries.iter().filter_map(|e| e["hours"].as_f64()).sum();
     let mut out = json!({ "from": from, "to": to, "total_hours": (total * 100.0).round() / 100.0, "entries": entries, "truncated": truncated });
     if truncated {
         out["note"] = json!(format!(
-            "Cut at {} entries per Harvest account: total_hours is a lower bound. Ask for a shorter range.",
-            harvest::ENTRIES_CAP
+            "Cut at {} entries per Clockify workspace: total_hours is a lower bound. Ask for a shorter range.",
+            tracker::ENTRIES_CAP
         ));
     }
     Ok(Json(out))
@@ -2550,8 +2509,6 @@ struct TimerBody {
     desk: Option<String>,
 }
 
-/// The manual timer, for work away from Claude Code — what harvest:track
-/// covered (decision 31).
 async fn timer_start(Ax(app): Ax<Shared>, headers: HeaderMap, Json(b): Json<TimerBody>) -> ApiResult {
     if !app.db.read(|st| st.settings.time) {
         return Err(bad("this desk captures no time"));
@@ -2576,14 +2533,6 @@ async fn timer_stop(Ax(app): Ax<Shared>) -> ApiResult {
     }
 }
 
-// ---------------------------------------------------------------- desks
-//
-// One desk per project (embarch-open-desk-proposal.md): a Linear project, a
-// Harvest project and task, GitHub repos, firmware repos, a saved bench.
-// Each session works on its own desk (EMB-94); the UI's selected desk only
-// picks the cards it shows. Every desk is published as `desks.json` beside
-// the state file, so embarch-api still finds a session's desk by its folder
-// while this service is stopped.
 
 pub fn publish_desks(app: &App) {
     let body = app.db.read(|st| json!({ "desks": st.desks.values().collect::<Vec<_>>() }));
@@ -2629,7 +2578,7 @@ struct DeskBody {
     #[serde(default)]
     linear: Option<store::LinearBinding>,
     #[serde(default)]
-    harvest: Option<HarvestTarget>,
+    target: Option<TimeTarget>,
     #[serde(default)]
     github_repos: Vec<String>,
     #[serde(default)]
@@ -2678,7 +2627,7 @@ async fn put_desk(Ax(app): Ax<Shared>, Json(b): Json<DeskBody>) -> ApiResult {
             id,
             name,
             linear: b.linear.clone(),
-            harvest: b.harvest.clone(),
+            target: b.target.clone(),
             github_repos: github,
             firmware_repos: repos,
             bench: b.bench.clone().filter(|x| !x.trim().is_empty()),
@@ -2701,9 +2650,6 @@ async fn delete_desk(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({ "ok": true })))
 }
 
-// Desk notes (decision 74): standing working agreements on a whole desk,
-// heard by every session in its repos at its start. Never a tile line, never
-// part of a Harvest note.
 
 #[derive(Deserialize)]
 struct DeskNoteBody {
@@ -2958,7 +2904,7 @@ pub fn day_json(st: &State, cache: &Cache, date: &str, now: i64) -> Value {
         let bench: Vec<&store::BenchEvent> = item.bench.iter().filter(|b| days.date(b.ms) == date).collect();
         let lines = lines_json(tile.map(|t| t.lines.as_slice()).unwrap_or_default());
         let entries: Vec<&store::LoggedEntry> = st
-            .harvest_logged
+            .logged
             .get(date)
             .into_iter()
             .flatten()
@@ -2981,11 +2927,11 @@ pub fn day_json(st: &State, cache: &Cache, date: &str, now: i64) -> Value {
                 "hours": t["hours"],
                 "captured_hours": t["captured_hours"],
                 "logged_hours": entries.iter().map(|e| e.hours).sum::<f64>(),
-                "harvest_entries": entries,
+                "entries": entries,
                 "status": t["status"],
                 "more": t["more"],
                 "folded_into": t["folded_into"],
-                "harvest": t["harvest"],
+                "target": t["target"],
                 "lines": lines,
                 "note": tile.and_then(|t| t.note.clone()),
                 "sessions": sessions.len(),
@@ -2997,14 +2943,14 @@ pub fn day_json(st: &State, cache: &Cache, date: &str, now: i64) -> Value {
     }
     // Entries no card claims — a call, an internal task, a key with no card
     // yet — are rows of their own, under the desk billing their project.
-    for e in st.harvest_logged.get(date).into_iter().flatten().filter(|e| st.item_for_entry(e).is_none()) {
+    for e in st.logged.get(date).into_iter().flatten().filter(|e| st.item_for_entry(e).is_none()) {
         let title = e.notes.lines().next().filter(|l| !l.trim().is_empty()).map(str::to_string)
-            .unwrap_or_else(|| format!("{} / {}", e.project, e.task));
+            .unwrap_or_else(|| [e.project.as_str(), e.task.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" / "));
         rows.push((
             st.desk_for_entry(e),
             json!({
                 "id": null, "tile": null, "title": title, "issue": null, "prs": [], "hours": 0.0, "captured_hours": 0.0,
-                "logged_hours": e.hours, "harvest_entries": [e], "status": "harvest_only", "harvest": null,
+                "logged_hours": e.hours, "entries": [e], "status": "tracker_only", "target": null,
                 "lines": [], "note": null, "sessions": 0, "live": 0, "bench": 0, "bench_failed": 0,
             }),
         ));
@@ -3028,7 +2974,7 @@ pub fn day_json(st: &State, cache: &Cache, date: &str, now: i64) -> Value {
         .filter(|r| r["status"] == "open" || r["more"] == true)
         .filter_map(|r| r["hours"].as_f64())
         .sum();
-    let logged: f64 = st.harvest_logged.get(date).into_iter().flatten().map(|e| e.hours).sum();
+    let logged: f64 = st.logged.get(date).into_iter().flatten().map(|e| e.hours).sum();
     let total = unsent + logged;
     json!({
         "date": date,
@@ -3047,7 +2993,7 @@ async fn day(Ax(app): Ax<Shared>, Path(date): Path<String>) -> ApiResult {
     let fetched = app.cache.lock().expect("cache").logged_fetched.get(&date).copied().unwrap_or(0);
     if now - fetched > 2 * 60_000 {
         if let Err(e) = refresh_logged(&app, &date).await {
-            tracing::warn!("reading Harvest for {date}: {e:#}");
+            tracing::warn!("reading Clockify for {date}: {e:#}");
         }
     }
     let cache = app.cache.lock().expect("cache");
@@ -3668,12 +3614,6 @@ pub async fn import_memories(app: &App) {
     tracing::info!("attached {added} memory notes from {} memory files", files.len());
 }
 
-// ---------------------------------------------------------------- what Harvest already holds
-//
-// The day list merges the entries Harvest already has — logged by hand, by
-// the Harvest app, or by a tile's ✓ — into the work items whose issue their
-// note names (decision 41). An entry naming an issue with no card makes the
-// card. The user can edit or delete an entry from the list.
 
 fn noon_ms(date: &str) -> Option<i64> {
     use chrono::TimeZone;
@@ -3683,19 +3623,19 @@ fn noon_ms(date: &str) -> Option<i64> {
 
 pub async fn refresh_logged(app: &App, date: &str) -> anyhow::Result<()> {
     let conns = Connectors::load()?;
-    if conns.harvest.is_empty() {
+    if conns.clockify.is_empty() {
         return Ok(());
     }
-    let raw = harvest::entries_between(&conns.harvest, date, date).await?.entries;
+    let raw = tracker::entries_between(&conns.clockify, date, date).await?.entries;
     let entries: Vec<store::LoggedEntry> = raw
         .iter()
         .map(|e| {
             let notes = e["notes"].as_str().unwrap_or_default().to_string();
             store::LoggedEntry {
-                id: e["id"].as_u64().unwrap_or(0),
-                account_id: e["account_id"].as_u64().unwrap_or(0),
-                project_id: e["project_id"].as_u64().unwrap_or(0),
-                task_id: e["task_id"].as_u64().unwrap_or(0),
+                id: e["id"].as_str().unwrap_or_default().to_string(),
+                workspace_id: e["workspace_id"].as_str().unwrap_or_default().to_string(),
+                project_id: e["project_id"].as_str().unwrap_or_default().to_string(),
+                task_id: e["task_id"].as_str().filter(|t| !t.is_empty()).map(str::to_string),
                 client: e["client"].as_str().unwrap_or_default().to_string(),
                 project: e["project"].as_str().unwrap_or_default().to_string(),
                 task: e["task"].as_str().unwrap_or_default().to_string(),
@@ -3707,7 +3647,7 @@ pub async fn refresh_logged(app: &App, date: &str) -> anyhow::Result<()> {
         })
         .collect();
     let missing: Vec<String> = app.db.write(|st| {
-        st.harvest_logged.insert(date.to_string(), entries.clone());
+        st.logged.insert(date.to_string(), entries.clone());
         let mut keys: Vec<String> = entries
             .iter()
             .filter_map(|e| e.issue_key.clone())
@@ -3741,8 +3681,8 @@ pub async fn refresh_logged(app: &App, date: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn entry_date(app: &App, id: u64) -> Option<String> {
-    app.db.read(|st| st.harvest_logged.iter().find(|(_, es)| es.iter().any(|e| e.id == id)).map(|(d, _)| d.clone()))
+fn entry_date(app: &App, id: &str) -> Option<String> {
+    app.db.read(|st| st.logged.iter().find(|(_, es)| es.iter().any(|e| e.id == id)).map(|(d, _)| d.clone()))
 }
 
 #[derive(Deserialize)]
@@ -3753,28 +3693,25 @@ struct EntryEdit {
     notes: Option<String>,
 }
 
-/// The user's edit of an entry already in Harvest, sent as they left it.
-async fn edit_entry(Ax(app): Ax<Shared>, Path((account, id)): Path<(u64, u64)>, Json(b): Json<EntryEdit>) -> ApiResult {
+async fn edit_entry(Ax(app): Ax<Shared>, Path((workspace, id)): Path<(String, String)>, Json(b): Json<EntryEdit>) -> ApiResult {
     if b.hours.is_some_and(|h| !(0.0..=24.0).contains(&h)) {
         return Err(bad("hours must be between 0 and 24"));
     }
     let conns = Connectors::load()?;
-    harvest::update_entry(&conns.harvest, account, id, b.hours, b.notes.as_deref()).await?;
-    if let Some(date) = entry_date(&app, id) {
+    tracker::update_entry(&conns.clockify, &workspace, &id, b.hours, b.notes.as_deref()).await?;
+    if let Some(date) = entry_date(&app, &id) {
         refresh_logged(&app, &date).await?;
     }
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Delete an entry from Harvest. A tile whose ✓ made it opens again, so its
-/// time is not lost with the entry.
-async fn remove_entry(Ax(app): Ax<Shared>, Path((account, id)): Path<(u64, u64)>) -> ApiResult {
+async fn remove_entry(Ax(app): Ax<Shared>, Path((workspace, id)): Path<(String, String)>) -> ApiResult {
     let conns = Connectors::load()?;
-    harvest::delete_entry(&conns.harvest, account, id).await?;
+    tracker::delete_entry(&conns.clockify, &workspace, &id).await?;
     app.db.write(|st| {
-        st.reopen_tiles_of_entry(id);
+        st.reopen_tiles_of_entry(&id);
     });
-    if let Some(date) = entry_date(&app, id) {
+    if let Some(date) = entry_date(&app, &id) {
         refresh_logged(&app, &date).await?;
     }
     Ok(Json(json!({ "ok": true })))
@@ -3796,15 +3733,13 @@ async fn sync_now(Ax(app): Ax<Shared>) -> ApiResult {
     Ok(Json(json!({ "ok": true })))
 }
 
-/// One pass of the background refresh: connector checks every five
-/// minutes, the visible cards' issues and PRs, and Harvest's entries.
 pub async fn sync_once(app: &App, force_issues: bool) {
     let now = now_ms();
     let Ok(conns) = Connectors::load() else { return };
 
     if now - app.cache.lock().expect("cache").last_status_ms > 5 * 60_000 {
         let mut status = vec![];
-        for (kind, list) in [("linear", &conns.linear), ("harvest", &conns.harvest)] {
+        for (kind, list) in [("linear", &conns.linear), ("clockify", &conns.clockify)] {
             for a in list.iter() {
                 status.push(check_one(kind, a).await);
             }
@@ -3874,7 +3809,7 @@ pub async fn sync_once(app: &App, force_issues: bool) {
     let fetched = app.cache.lock().expect("cache").logged_fetched.get(&today).copied().unwrap_or(0);
     if force_issues || now - fetched > 2 * 60_000 {
         if let Err(e) = refresh_logged(app, &today).await {
-            tracing::warn!("reading Harvest for {today}: {e:#}");
+            tracing::warn!("reading Clockify for {today}: {e:#}");
         }
     }
     let due = {
@@ -3883,7 +3818,7 @@ pub async fn sync_once(app: &App, force_issues: bool) {
     };
     for day in due {
         if let Err(e) = refresh_logged(app, &day).await {
-            tracing::warn!("reading Harvest for {day}: {e:#}");
+            tracing::warn!("reading Clockify for {day}: {e:#}");
             // Back off a failed day for the interval rather than retry every pass.
             app.cache.lock().expect("cache").logged_fetched.insert(day, now);
         }
@@ -4172,7 +4107,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tile_proposes_only_the_gap_and_the_day_merges_harvest_entries() {
+    fn a_tile_proposes_only_the_gap_and_the_day_merges_tracked_entries() {
         let mut st = State::default();
         let issue = store::IssueRef { key: "ABC-1".into(), ..Default::default() };
         let w = st.create_item("Bootload", Some(issue), D0);
@@ -4181,10 +4116,10 @@ mod tests {
         crate::store::record_activity(&mut s1, D0 + 9 * H, &UtcDays);
         crate::store::record_activity(&mut s1, D0 + 12 * H, &UtcDays);
         st.sessions.insert("s".into(), s1);
-        let entry = |id, key: Option<&str>, hours, notes: &str| store::LoggedEntry {
-            id, issue_key: key.map(str::to_string), hours, notes: notes.into(), project: "P".into(), task: "T".into(), ..Default::default()
+        let entry = |id: u32, key: Option<&str>, hours, notes: &str| store::LoggedEntry {
+            id: id.to_string(), issue_key: key.map(str::to_string), hours, notes: notes.into(), project: "P".into(), task: "T".into(), ..Default::default()
         };
-        st.harvest_logged.insert("2026-10-22".into(), vec![
+        st.logged.insert("2026-10-22".into(), vec![
             entry(1, Some("ABC-1"), 2.0, "ABC-1: bring-up"),
             entry(2, None, 0.5, "Weekly sync"),
         ]);
@@ -4194,9 +4129,9 @@ mod tests {
         let rows: Vec<&Value> = d["groups"].as_array().unwrap().iter().flat_map(|g| g["items"].as_array().unwrap()).collect();
         let item = rows.iter().find(|r| r["title"] == "Bootload").unwrap();
         assert_eq!(item["logged_hours"], 2.0);
-        assert_eq!(item["harvest_entries"][0]["id"], 1);
-        assert!(rows.iter().any(|r| r["title"] == "Weekly sync" && r["status"] == "harvest_only"));
-        assert_eq!(d["total_hours"], 3.5, "1h unsent + 2.5h already in Harvest");
+        assert_eq!(item["entries"][0]["id"], "1");
+        assert!(rows.iter().any(|r| r["title"] == "Weekly sync" && r["status"] == "tracker_only"));
+        assert_eq!(d["total_hours"], 3.5, "1h unsent + 2.5h already in Clockify");
     }
 
     #[test]
@@ -4228,7 +4163,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tile_harvest_already_covers_closes_itself_and_opens_again_when_the_entry_goes() {
+    fn a_tile_the_tracker_already_covers_closes_itself_and_opens_again_when_the_entry_goes() {
         let mut st = State::default();
         let issue = store::IssueRef { key: "ABC-1".into(), ..Default::default() };
         let w = st.create_item("Bootload", Some(issue), D0);
@@ -4237,8 +4172,8 @@ mod tests {
         crate::store::record_activity(&mut s1, D0 + 9 * H, &UtcDays);
         crate::store::record_activity(&mut s1, D0 + 10 * H, &UtcDays);
         st.sessions.insert("s".into(), s1);
-        st.harvest_logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
-            id: 1, issue_key: Some("ABC-1".into()), hours: 4.0, notes: "ABC-1: bring-up".into(), ..Default::default()
+        st.logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
+            id: "1".into(), issue_key: Some("ABC-1".into()), hours: 4.0, notes: "ABC-1: bring-up".into(), ..Default::default()
         }]);
         assert_eq!(tile_json(&st, &w, "2026-10-22")["covered"], true);
         let v = view_json(&st, &Cache::default(), D0 + 11 * H, 7, None, &UtcDays);
@@ -4247,7 +4182,7 @@ mod tests {
         st.tile_mut(&w, "2026-10-22").hours_override = Some(0.5);
         assert_eq!(tile_json(&st, &w, "2026-10-22")["covered"], false, "hours set by hand are the user's call");
         st.tile_mut(&w, "2026-10-22").hours_override = None;
-        st.harvest_logged.clear();
+        st.logged.clear();
         let v = view_json(&st, &Cache::default(), D0 + 11 * H, 7, None, &UtcDays);
         assert_eq!(v["hand"][0]["hours"], 1.0);
     }
@@ -4265,35 +4200,34 @@ mod tests {
         // The state approve_tile leaves: sent hours, no override.
         let t = st.tile_mut(&w, "2026-10-22");
         t.status = TileStatus::Approved;
-        t.harvest_entry_id = Some(7);
+        t.entry_id = Some("7".into());
         t.final_seconds = Some(3600);
         t.sent_hours = Some(1.0);
-        st.harvest_logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
-            id: 7, issue_key: Some("ABC-1".into()), hours: 1.0, notes: "x".into(), ..Default::default()
+        st.logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
+            id: "7".into(), issue_key: Some("ABC-1".into()), hours: 1.0, notes: "x".into(), ..Default::default()
         }]);
         assert_eq!(tile_json(&st, &w, "2026-10-22")["hours"], 1.0, "an approved tile reads what it sent");
         // More session time, then the entry is deleted.
         let mut s = st.sessions.remove("s").unwrap();
         crate::store::record_activity(&mut s, D0 + 11 * H, &UtcDays);
         st.sessions.insert("s".into(), s);
-        st.harvest_logged.clear();
-        st.reopen_tiles_of_entry(7);
+        st.logged.clear();
+        st.reopen_tiles_of_entry("7");
         let j = tile_json(&st, &w, "2026-10-22");
         assert_eq!(j["status"], "open");
         assert_eq!(j["hours"], 2.0, "the reopened tile proposes the current gap, not the deleted entry's hours");
-        // Harvest covers it again: it closes itself.
-        st.harvest_logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
-            id: 8, issue_key: Some("ABC-1".into()), hours: 2.0, notes: "y".into(), ..Default::default()
+        st.logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
+            id: "8".into(), issue_key: Some("ABC-1".into()), hours: 2.0, notes: "y".into(), ..Default::default()
         }]);
         assert_eq!(tile_json(&st, &w, "2026-10-22")["covered"], true);
-        st.harvest_logged.clear();
+        st.logged.clear();
         // A typed override survives a reopen.
         let t = st.tile_mut(&w, "2026-10-22");
         t.hours_override = Some(0.5);
         t.status = TileStatus::Approved;
-        t.harvest_entry_id = Some(9);
+        t.entry_id = Some("9".into());
         t.sent_hours = Some(0.5);
-        st.reopen_tiles_of_entry(9);
+        st.reopen_tiles_of_entry("9");
         assert_eq!(tile_json(&st, &w, "2026-10-22")["hours"], 0.5);
         // PATCH null clears it; absent leaves it.
         let p: TilePatch = serde_json::from_str(r#"{"note":"n"}"#).unwrap();
@@ -4324,11 +4258,11 @@ mod tests {
         t.status = TileStatus::Approved;
         t.final_seconds = Some(3600);
         t.sent_hours = Some(1.5);
-        t.harvest_entry_id = Some(7);
+        t.entry_id = Some("7".into());
         t.acted_ms = Some(D0 + 10 * H);
         t.note = Some("ABC-1: bring-up".into());
-        st.harvest_logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
-            id: 7, issue_key: Some("ABC-1".into()), hours: 1.5, notes: "ABC-1: bring-up".into(), ..Default::default()
+        st.logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
+            id: "7".into(), issue_key: Some("ABC-1".into()), hours: 1.5, notes: "ABC-1: bring-up".into(), ..Default::default()
         }]);
         let v = view_json(&st, &Cache::default(), D0 + 13 * H, 7, None, &UtcDays);
         let t = &v["hand"][0];
@@ -4389,16 +4323,16 @@ mod tests {
         }
         st.add_line(&w, "2026-10-22", "read the contract", "agent", D0 + 10 * H);
         st.add_line(&w, "2026-10-24", "wrote the link", "agent", D0 + 58 * H);
-        st.harvest_logged.insert("2026-10-22".into(), vec![store::LoggedEntry { id: 1, hours: 0.5, notes: "x".into(), ..Default::default() }]);
+        st.logged.insert("2026-10-22".into(), vec![store::LoggedEntry { id: "1".into(), hours: 0.5, notes: "x".into(), ..Default::default() }]);
         st.items.get_mut(&w).unwrap().issue = Some(store::IssueRef { key: "ABC-1".into(), ..Default::default() });
-        st.harvest_logged.get_mut("2026-10-22").unwrap()[0].issue_key = Some("ABC-1".into());
+        st.logged.get_mut("2026-10-22").unwrap()[0].issue_key = Some("ABC-1".into());
         assert!(st.fold_tile(&w, "2026-10-22", "2026-10-22", D0).is_err());
         assert!(st.fold_tile(&w, "2026-10-22", "2026-10-23", D0).is_err(), "no tile that day");
         st.fold_tile(&w, "2026-10-22", "2026-10-24", D0 + 60 * H).unwrap();
         let v = view_json(&st, &Cache::default(), D0 + 60 * H, 7, None, &UtcDays);
         let hand = v["hand"].as_array().unwrap();
         assert_eq!(hand.len(), 1, "{v}");
-        assert_eq!((hand[0]["date"].as_str(), hand[0]["hours"].as_f64()), (Some("2026-10-24"), Some(4.5)), "the half hour Harvest held is not carried");
+        assert_eq!((hand[0]["date"].as_str(), hand[0]["hours"].as_f64()), (Some("2026-10-24"), Some(4.5)), "the half hour Clockify held is not carried");
         let notes: Vec<String> = st.day_notes(&w, "2026-10-24", &UtcDays).into_iter().map(|l| l.text).collect();
         assert_eq!(notes, ["read the contract", "wrote the link"]);
         assert_eq!(hand[0]["lines"].as_array().unwrap().len(), 2, "the card shows the lines it will send");
@@ -4435,7 +4369,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_day_reports_the_hours_it_carried_not_less_the_harvest_hours_twice() {
+    fn a_folded_day_reports_the_hours_it_carried_not_less_the_tracked_hours_twice() {
         let mut st = State::default();
         let w = st.create_item("Comms", Some(store::IssueRef { key: "ABC-1".into(), ..Default::default() }), D0);
         for (sid, day, hours) in [("s1", 0, 3), ("s2", 2, 1)] {
@@ -4445,8 +4379,8 @@ mod tests {
             crate::store::record_activity(&mut s, D0 + day * 24 * H + (9 + hours) * H, &UtcDays);
             st.sessions.insert(sid.into(), s);
         }
-        st.harvest_logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
-            id: 1, issue_key: Some("ABC-1".into()), hours: 0.5, notes: "x".into(), ..Default::default()
+        st.logged.insert("2026-10-22".into(), vec![store::LoggedEntry {
+            id: "1".into(), issue_key: Some("ABC-1".into()), hours: 0.5, notes: "x".into(), ..Default::default()
         }]);
         st.fold_tile(&w, "2026-10-22", "2026-10-24", D0 + 60 * H).unwrap();
         let t = tile_json(&st, &w, "2026-10-22");
@@ -4537,7 +4471,7 @@ mod tests {
         assert!(st.move_hours(&a, &b, "2026-10-2", 1.0, &[], D0).is_err());
 
         set(&mut st, &a, TileStatus::Approved);
-        assert!(refused(&mut st, &a, &b, 1.0, &[]).contains("already in Harvest (sent)"));
+        assert!(refused(&mut st, &a, &b, 1.0, &[]).contains("already in Clockify (sent)"));
         set(&mut st, &a, TileStatus::Discarded);
         assert!(refused(&mut st, &a, &b, 1.0, &[]).contains("was discarded"));
         set(&mut st, &a, TileStatus::Folded);
@@ -4547,7 +4481,7 @@ mod tests {
 
         set(&mut st, &c, TileStatus::Approved);
         let e = refused(&mut st, &a, &c, 1.0, &[]);
-        assert!(e.contains(&c) && e.contains("already in Harvest"), "{e}");
+        assert!(e.contains(&c) && e.contains("already in Clockify"), "{e}");
         set(&mut st, &c, TileStatus::Open);
         st.items.get_mut(&b).unwrap().archived = true;
         assert!(refused(&mut st, &a, &b, 1.0, &[]).contains("archived"));
@@ -4620,8 +4554,8 @@ mod tests {
         assert!(refused(&mut st, "w-none", "2026-10-22", Some(1.0)).contains("no work item w-none"));
 
         set(&mut st, TileStatus::Approved);
-        assert!(refused(&mut st, &a, "2026-10-22", Some(1.0)).contains("already in Harvest (sent)"));
-        assert!(refused(&mut st, &a, "2026-10-22", None).contains("already in Harvest (sent)"));
+        assert!(refused(&mut st, &a, "2026-10-22", Some(1.0)).contains("already in Clockify (sent)"));
+        assert!(refused(&mut st, &a, "2026-10-22", None).contains("already in Clockify (sent)"));
         set(&mut st, TileStatus::Discarded);
         assert!(refused(&mut st, &a, "2026-10-22", Some(1.0)).contains("was discarded"));
         set(&mut st, TileStatus::Folded);
@@ -4821,12 +4755,16 @@ mod tests {
     #[test]
     fn the_polish_prompt_carries_lines_targets_and_the_reply_shape() {
         let lines = vec![store::Line::new(0, "smp: retry a busy upload", "commit")];
-        let targets = vec![harvest::Target {
-            account_id: 1, account_name: "a".into(), project_id: 2, project_name: "Fw".into(),
-            client_name: "C".into(), task_id: 3, task_name: "Dev".into(),
-        }];
-        let p = polish_prompt("ABC-123 Bootload", "2026-10-22", 2.5, &lines, &targets, &[]);
-        assert!(p.contains("smp: retry a busy upload") && p.contains("1 / 2 / 3: C / Fw / Dev") && p.contains("\"note\""));
+        let dev = tracker::Target {
+            workspace_id: "w1".into(), workspace_name: "a".into(), project_id: "p2".into(), project_name: "Fw".into(),
+            client_name: "C".into(), task_id: Some("t3".into()), task_name: "Dev".into(),
+        };
+        let bare = tracker::Target { task_id: None, task_name: String::new(), ..dev.clone() };
+        let recent = vec![json!({ "workspace_id": "w1", "project_id": "p2", "task_id": null, "notes": "ABC-1: earlier" })];
+        let p = polish_prompt("ABC-123 Bootload", "2026-10-22", 2.5, &lines, &[dev, bare], &recent);
+        assert!(p.contains("smp: retry a busy upload") && p.contains("w1 / p2 / t3: C / Fw / Dev") && p.contains("\"note\""), "{p}");
+        assert!(p.contains("w1 / p2 / -: C / Fw / no task") && p.contains("- w1 / p2 / -: ABC-1: earlier"), "{p}");
+        assert!(p.contains("\"workspace_id\"") && p.contains("\"task_id\": null"), "{p}");
     }
 
     #[test]
@@ -5051,7 +4989,7 @@ mod tests {
         app.db.write(|st| { st.tiles.get_mut(&tile).unwrap().status = store::TileStatus::Approved; });
         let Err(ApiError(c, m)) = un("s", &nid).await else { panic!("sent tile") };
         assert_eq!(c, StatusCode::BAD_REQUEST);
-        assert!(m.contains("Harvest"), "{m}");
+        assert!(m.contains("Clockify"), "{m}");
         app.db.write(|st| { st.tiles.get_mut(&tile).unwrap().status = store::TileStatus::Open; });
         let Ok(Json(v)) = un("s", &nid).await else { panic!("own line stayed") };
         assert_eq!(v["removed"], nid.as_str());

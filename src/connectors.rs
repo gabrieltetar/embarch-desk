@@ -1,24 +1,9 @@
-//! The pasted tokens, one per account, in `connectors.toml` (owner-only).
-//!
-//! v1 takes tokens, not OAuth (proposal decision 16): a GitHub token or the
-//! user's existing `gh` login, a Linear personal API key per workspace, and a
-//! Harvest personal access token (which covers every account its user has).
-//! The one exception is a Linear workspace that gives the user no key: it
-//! signs in through Linear's MCP server, and its account carries the grant
-//! that renews the token (decision 68).
-//! **No token ever leaves this file except in the request it authorizes** —
-//! the HTTP surface reports labels, never values.
-//!
-//! A kind this version does not know — a `[[slack]]` table from before the
-//! Slack connector was removed (decision 66) — is never read, and is written
-//! back as it was whenever the file is saved: the desk does not delete a
-//! token it was not asked to delete.
 
 use crate::paths;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const KINDS: [&str; 3] = ["linear", "harvest", "github"];
+pub const KINDS: [&str; 3] = ["linear", "clockify", "github"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Account {
@@ -50,7 +35,7 @@ pub struct Connectors {
     #[serde(default)]
     pub linear: Vec<Account>,
     #[serde(default)]
-    pub harvest: Vec<Account>,
+    pub clockify: Vec<Account>,
     #[serde(default)]
     pub github: Vec<Account>,
     /// Every table of a kind not above, kept only to be saved back unchanged.
@@ -80,7 +65,7 @@ impl Connectors {
     pub fn list_mut(&mut self, kind: &str) -> Result<&mut Vec<Account>> {
         Ok(match kind {
             "linear" => &mut self.linear,
-            "harvest" => &mut self.harvest,
+            "clockify" => &mut self.clockify,
             "github" => &mut self.github,
             other => bail!("unknown connector kind {other:?}; one of {KINDS:?}"),
         })
@@ -199,7 +184,7 @@ mod tests {
         c.upsert("linear", "client", "c").unwrap();
         assert_eq!(c.linear.len(), 2);
         assert_eq!(c.linear[0].token, "b");
-        assert!(c.upsert("harvest", "", "x").is_err());
+        assert!(c.upsert("clockify", "", "x").is_err());
         assert!(c.upsert("slack", "ws", "xoxp-1").is_err());
         assert!(c.upsert("jira", "a", "b").is_err());
         assert!(c.remove("linear", "work").unwrap());
@@ -209,7 +194,7 @@ mod tests {
     #[test]
     fn the_file_round_trips() {
         let mut c = Connectors::default();
-        c.upsert("harvest", "me", "pat").unwrap();
+        c.upsert("clockify", "me", "key").unwrap();
         c.upsert("github", "me", "ghp-1").unwrap();
         let grant = McpGrant { client_id: "c1".into(), refresh_token: "r1".into(), expires_ms: 5 };
         c.put("linear", Account { mcp: Some(grant), ..Account::new("client", "a1") }).unwrap();
@@ -218,7 +203,18 @@ mod tests {
         assert_eq!(back, c);
         // A pasted key's table stays as it was: no empty `mcp` written beside it.
         assert_eq!(saved.matches("[linear.mcp]").count(), 1);
-        assert!(!saved.contains("[harvest.mcp]"));
+        assert!(!saved.contains("[clockify.mcp]"));
+    }
+
+    #[test]
+    fn a_harvest_account_from_before_clockify_is_no_kind_and_survives_a_save() {
+        let old = "[[harvest]]\nlabel = \"work\"\ntoken = \"pat-1\"\n";
+        let mut c: Connectors = toml::from_str(old).unwrap();
+        assert!(c.list_mut("harvest").is_err());
+        c.upsert("clockify", "work", "key-1").unwrap();
+        let back: toml::Table = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back["harvest"].as_array().unwrap()[0]["token"].as_str(), Some("pat-1"));
+        assert_eq!(back["clockify"].as_array().unwrap()[0]["token"].as_str(), Some("key-1"));
     }
 
     /// A file written before the Slack connector went (decision 66) loads,
@@ -230,14 +226,14 @@ mod tests {
         assert_eq!(c.linear.len(), 1);
         assert!(c.list_mut("slack").is_err());
         assert!(c.remove("slack", "ws").is_err());
-        c.upsert("harvest", "me", "pat").unwrap();
+        c.upsert("clockify", "me", "key").unwrap();
         let saved = toml::to_string(&c).unwrap();
         let back: toml::Table = toml::from_str(&saved).unwrap();
         let slack = back["slack"].as_array().unwrap();
         assert_eq!(slack.len(), 1);
         assert_eq!(slack[0]["label"].as_str(), Some("ws"));
         assert_eq!(slack[0]["token"].as_str(), Some("xoxp-1"));
-        assert_eq!(back["harvest"].as_array().unwrap().len(), 1);
+        assert_eq!(back["clockify"].as_array().unwrap().len(), 1);
         assert_eq!(back["linear"].as_array().unwrap().len(), 1);
     }
 }

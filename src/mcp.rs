@@ -464,7 +464,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Add a note to this session's work item: one short line, unasked, whenever something worth keeping happens — kind done (the default) for a piece of work finished without a commit, finding, decision, handoff or todo. Too many rather than too few; the user cuts. Commits and memory-file writes are added automatically; do not repeat them. The day's notes become the Harvest note. Set item (an issue key or desk item id) only when the note is about a different work item than this session's own, such as something learned about another issue while working on this one: it lands on that item's tile for today, with this session's id. An unknown item is an error and nothing is written.")]
+    #[tool(description = "Add a note to this session's work item: one short line, unasked, whenever something worth keeping happens — kind done (the default) for a piece of work finished without a commit, finding, decision, handoff or todo. Too many rather than too few; the user cuts. Commits and memory-file writes are added automatically; do not repeat them. The day's notes become the Clockify note. Set item (an issue key or desk item id) only when the note is about a different work item than this session's own, such as something learned about another issue while working on this one: it lands on that item's tile for today, with this session's id. An unknown item is an error and nothing is written.")]
     async fn desk_add_line(&self, Parameters(p): Parameters<LineParams>) -> Result<CallToolResult, McpError> {
         match self.client.post(&format!("/sessions/{}/line", p.session_id), json!({ "text": p.text, "kind": p.kind, "item": p.item })).await {
             Ok(v) => ok(v),
@@ -472,7 +472,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Take back a note this session wrote with desk_add_line, by the note_id it answered with: use it when a note landed on the wrong work item or was wrong. Only a note this session wrote, and only while its tile is not yet sent to Harvest; a sent tile's note stays, so add a correcting note instead.")]
+    #[tool(description = "Take back a note this session wrote with desk_add_line, by the note_id it answered with: use it when a note landed on the wrong work item or was wrong. Only a note this session wrote, and only while its tile is not yet sent to Clockify; a sent tile's note stays, so add a correcting note instead.")]
     async fn desk_remove_line(&self, Parameters(p): Parameters<UnlineParams>) -> Result<CallToolResult, McpError> {
         match self.client.delete(&format!("/sessions/{}/line/{}", p.session_id, p.note_id)).await {
             Ok(v) => ok(v),
@@ -480,7 +480,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Add a standing note to the desk this session belongs to: a working agreement that should hold for every future session in this desk's repos — the user said always, never, from now on or in this repo, or agreed when you asked. Never progress, findings or task state (that is desk_add_line). Never part of Harvest. One rule per note, at most 500 characters; a desk holds 4,000.")]
+    #[tool(description = "Add a standing note to the desk this session belongs to: a working agreement that should hold for every future session in this desk's repos — the user said always, never, from now on or in this repo, or agreed when you asked. Never progress, findings or task state (that is desk_add_line). Never part of Clockify. One rule per note, at most 500 characters; a desk holds 4,000.")]
     async fn desk_add_desk_note(&self, Parameters(p): Parameters<DeskNoteParams>) -> Result<CallToolResult, McpError> {
         match self.client.post(&format!("/sessions/{}/desk-note", p.session_id), json!({ "text": p.text })).await {
             Ok(v) => ok(v),
@@ -527,7 +527,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "One day's time as the desk holds it, any past day included: every work item with time, lines, sessions or Harvest entries that day, grouped by desk, each with its tile id, hours (typed, else what it proposes; a sent tile's are what was sent), captured and logged hours, status (open, approved, discarded, folded), lines with their ids and Harvest entries; Harvest entries no card claims are rows of their own. Read-only. Use it to check a split of time against the desk's own numbers.")]
+    #[tool(description = "One day's time as the desk holds it, any past day included: every work item with time, lines, sessions or Clockify entries that day, grouped by desk, each with its tile id, hours (typed, else what it proposes; a sent tile's are what was sent), captured and logged hours, status (open, approved, discarded, folded), lines with their ids and Clockify entries; Clockify entries no card claims are rows of their own. Read-only. Use it to check a split of time against the desk's own numbers.")]
     async fn desk_day(&self, Parameters(p): Parameters<DayParams>) -> Result<CallToolResult, McpError> {
         match self.client.get(&format!("/day/{}", crate::uri::encode(p.date.trim()))).await {
             Ok(v) => ok(v),
@@ -535,7 +535,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Move hours, and optionally some of its lines, from one work item's open tile to another work item's tile on the same day, when the user asks to split a day's time across items: the source's hours go down and the target's go up by the same amount, both set as typed hours, and the target tile is made if its item has no time that day. Both tiles stay open for the user's check mark on the Desk tab; nothing reaches Harvest. A sent, discarded or folded tile, on either side, is refused with its state, as is more hours than the source proposes. Answers both tiles.")]
+    #[tool(description = "Move hours, and optionally some of its lines, from one work item's open tile to another work item's tile on the same day, when the user asks to split a day's time across items: the source's hours go down and the target's go up by the same amount, both set as typed hours, and the target tile is made if its item has no time that day. Both tiles stay open for the user's check mark on the Desk tab; nothing reaches Clockify. A sent, discarded or folded tile, on either side, is refused with its state, as is more hours than the source proposes. Answers both tiles.")]
     async fn desk_move_hours(&self, Parameters(p): Parameters<MoveParams>) -> Result<CallToolResult, McpError> {
         let body = json!({ "to_item": p.to_item, "hours": p.hours, "lines": p.lines });
         match self.client.post(&format!("/tiles/{}/move", crate::uri::encode(p.tile.trim())), body).await {
@@ -544,7 +544,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Type an open tile's hours, when the user asks you to change a day's time on a work item: dropping idle time, or setting the hours a split should land on. Unlike desk_move_hours it changes the day's total. The tile is made when the item has a card but no time that day; null hours clears the typed value back to what the desk computed. A typed value stops a tile that is still counting (today's, with a live session) from counting further, as on the Desk tab. The tile stays open for the user's check mark on the Desk tab; nothing reaches Harvest. A sent, discarded or folded tile is refused with its state. Answers the tile.")]
+    #[tool(description = "Type an open tile's hours, when the user asks you to change a day's time on a work item: dropping idle time, or setting the hours a split should land on. Unlike desk_move_hours it changes the day's total. The tile is made when the item has a card but no time that day; null hours clears the typed value back to what the desk computed. A typed value stops a tile that is still counting (today's, with a live session) from counting further, as on the Desk tab. The tile stays open for the user's check mark on the Desk tab; nothing reaches Clockify. A sent, discarded or folded tile is refused with its state. Answers the tile.")]
     async fn desk_set_hours(&self, Parameters(p): Parameters<SetHoursParams>) -> Result<CallToolResult, McpError> {
         match self.client.post(&format!("/tiles/{}/hours", crate::uri::encode(p.tile.trim())), json!({ "hours": p.hours })).await {
             Ok(v) => ok(v),
@@ -700,17 +700,17 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "The user's Harvest time entries between two dates (default: this week), with the total. Read-only: time is never logged from a session — it is captured on the work item's tile and the user sends it with a check mark on the Desk tab.")]
-    async fn harvest_entries(&self, Parameters(p): Parameters<RangeParams>) -> Result<CallToolResult, McpError> {
-        match self.client.post("/harvest/entries", json!({ "from": p.from, "to": p.to })).await {
+    #[tool(description = "The user's Clockify time entries between two dates (default: this week), with the total. Read-only: time is never logged from a session — it is captured on the work item's tile and the user sends it with a check mark on the Desk tab.")]
+    async fn time_entries(&self, Parameters(p): Parameters<RangeParams>) -> Result<CallToolResult, McpError> {
+        match self.client.post("/time/entries", json!({ "from": p.from, "to": p.to })).await {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
     }
 
-    #[tool(description = "The Harvest projects and tasks the user can log to, across every account.")]
-    async fn harvest_projects(&self) -> Result<CallToolResult, McpError> {
-        match self.client.get("/harvest/targets").await {
+    #[tool(description = "The Clockify projects and tasks the user can log to, across every workspace their key reaches: workspace_id, project_id and task_id (null for the project with no task) with their names.")]
+    async fn time_projects(&self) -> Result<CallToolResult, McpError> {
+        match self.client.get("/time/targets").await {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
@@ -724,7 +724,7 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "The desks — one per project: its Linear project, Harvest project and task, GitHub repos, firmware repos and saved bench — the one this session works on (`session`: its folder's desk, else its work item's, null for none), and the one the UI shows (`open`).")]
+    #[tool(description = "The desks — one per project: its Linear project, Clockify project and task, GitHub repos, firmware repos and saved bench — the one this session works on (`session`: its folder's desk, else its work item's, null for none), and the one the UI shows (`open`).")]
     async fn desk_list_desks(&self) -> Result<CallToolResult, McpError> {
         match self.client.get("/desks").await {
             Ok(v) => ok(v),
@@ -781,13 +781,13 @@ impl DeskMcp {
 impl ServerHandler for DeskMcp {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "embarch-desk: the one access point to Linear and Harvest, and the work item this session's \
+            "embarch-desk: the one access point to Linear and Clockify, and the work item this session's \
              time and notes belong to. desk_work_item returns everything the desk holds about the session's \
              item. Read Linear with linear_get_issue, linear_my_issues, linear_search and linear_list_issues, an issue's images and files with linear_get_file, and list the \
              connected workspaces' team keys with linear_teams; read a pull request's review threads with github_pr_threads and propose replies to them with github_draft_review_replies; restack a stacked branch onto its moved base with desk_restack and its resolve, continue and abort steps; \
              move a status with linear_set_status; propose a comment, an issue or a change to one with linear_draft_comment, \
-             linear_draft_issue or linear_draft_edit — they wait for the user's Send on the Desk tab; change one still waiting with desk_revise_draft, which keeps the user's edits, and read what the user changed with desk_get_draft. Read Harvest with \
-             harvest_entries and harvest_projects; time is never logged to Harvest from a session: add notes with \
+             linear_draft_issue or linear_draft_edit — they wait for the user's Send on the Desk tab; change one still waiting with desk_revise_draft, which keeps the user's edits, and read what the user changed with desk_get_draft. Read Clockify with \
+             time_entries and time_projects; time is never logged to Clockify from a session: add notes with \
              desk_add_line and the user sends the tile. Read any day's tiles with desk_day; when the user asks, split a tile's hours \
              across work items with desk_move_hours and type a tile's hours with desk_set_hours; those tiles still wait for the user's send. A rule the user sets for every session in this desk's \
              repos (always, never, from now on, in this repo) is a desk note, added with desk_add_desk_note, \
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(add["required"], json!(["session_id", "repo"]));
         let desk_note = tool("desk_add_desk_note");
         assert_eq!(serde_json::to_value(&desk_note.input_schema).unwrap()["required"], json!(["session_id", "text"]));
-        assert!(desk_note.description.as_deref().unwrap_or_default().contains("Never part of Harvest"));
+        assert!(desk_note.description.as_deref().unwrap_or_default().contains("Never part of Clockify"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 mod claude;
 mod brief;
 mod client;
+mod clockify;
 mod closeout;
 mod connectors;
 mod db;
@@ -12,7 +13,6 @@ mod draftedit;
 mod events;
 mod files;
 mod github;
-mod harvest;
 mod hook;
 mod inspect;
 mod linear;
@@ -83,7 +83,7 @@ enum Cmd {
     },
     /// Add a connector; the token is read from stdin so it stays out of shell history.
     Connect {
-        /// linear, harvest or github
+        #[arg(help = "linear, clockify or github")]
         kind: String,
         /// A name for this account, e.g. the workspace
         label: String,

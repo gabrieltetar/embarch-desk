@@ -27,6 +27,7 @@ pub const SESSION_TTL_MS: i64 = 35 * 24 * 3600 * 1000;
 /// Time captured after a ✓ under which no continuation is dealt (decision
 /// 64): the session's own last events after the click are not more work.
 pub const MORE_MIN_SECONDS: i64 = 5 * 60;
+pub const TIME_TRACKER: &str = "clockify";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -52,8 +53,6 @@ pub struct State {
     /// any other and lands on the same tile.
     #[serde(default)]
     pub timer: Option<Timer>,
-    /// One desk per project: a Linear project, a Harvest project, its GitHub
-    /// repos, firmware repos and saved bench (`embarch-open-desk-proposal.md`).
     #[serde(default)]
     pub desks: BTreeMap<String, Desk>,
     /// The desk the UI has selected, or none: whose cards the Desk tab shows
@@ -62,10 +61,10 @@ pub struct State {
     /// EMB-94 called it `open_desk`.
     #[serde(default, alias = "open_desk")]
     pub ui_desk: Option<String>,
-    /// What Harvest already holds, per day: entries logged by hand, by the
-    /// Harvest app, or by a tile's ✓. A tile proposes only the gap.
     #[serde(default)]
-    pub harvest_logged: BTreeMap<String, Vec<LoggedEntry>>,
+    pub logged: BTreeMap<String, Vec<LoggedEntry>>,
+    #[serde(default)]
+    pub time_tracker: String,
     /// Notes kept on the work item itself rather than on a day's tile, by
     /// item id: captured memory files, every version, and the lines of tiles
     /// already archived — the work's knowledge outlives its tiles
@@ -90,10 +89,6 @@ pub struct State {
     pub mailbox: Vec<MailboxEntry>,
     #[serde(default)]
     pub settings: Settings,
-    /// Standing notes on a whole desk, by desk id (decision 74): working
-    /// agreements every session in the desk's repos hears at its start.
-    /// Kept outside `Desk`, which the desk form rebuilds and `desks.json`
-    /// publishes, and outside `notes` and `tiles`, which Harvest reads.
     #[serde(default)]
     pub desk_notes: BTreeMap<String, Vec<DeskNote>>,
 }
@@ -111,9 +106,6 @@ pub struct Settings {
     /// before it existed included.
     #[serde(default = "on")]
     pub promptu: bool,
-    /// Capture time: spans, tiles, the hand and the manual timer. On by
-    /// default, a state written before it existed included. A desk with no
-    /// Harvest (the dev desk) turns it off.
     #[serde(default = "on")]
     pub time: bool,
     /// The agent issue and comment tools send straight away instead of
@@ -240,10 +232,11 @@ pub struct MemoryFile {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LoggedEntry {
-    pub id: u64,
-    pub account_id: u64,
-    pub project_id: u64,
-    pub task_id: u64,
+    pub id: String,
+    pub workspace_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub client: String,
     pub project: String,
     pub task: String,
@@ -290,9 +283,8 @@ pub struct Desk {
     pub name: String,
     #[serde(default)]
     pub linear: Option<LinearBinding>,
-    /// Every tile's default Harvest project and task (Intercreate's account).
     #[serde(default)]
-    pub harvest: Option<HarvestTarget>,
+    pub target: Option<TimeTarget>,
     /// `owner/repo`, where its PRs are looked for.
     #[serde(default)]
     pub github_repos: Vec<String>,
@@ -317,9 +309,6 @@ pub const DESK_NOTES_MAX_CHARS: usize = 4_000;
 /// What marks a note an agent wrote, in the list a session hears.
 pub const DESK_NOTE_AGENT_MARK: &str = " (added by an agent)";
 
-/// A standing note on a whole desk (decision 74): "in repo X, the only build
-/// that matters is app Y on board Z". Every session in the desk's repos
-/// hears it at its start; it is never a tile line and never reaches Harvest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeskNote {
     /// `kn<N>`, unique across every desk.
@@ -603,10 +592,11 @@ impl Line {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct HarvestTarget {
-    pub account_id: u64,
-    pub project_id: u64,
-    pub task_id: u64,
+pub struct TimeTarget {
+    pub workspace_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub label: String,
 }
@@ -618,8 +608,6 @@ pub enum TileStatus {
     Open,
     Approved,
     Discarded,
-    /// Its time and lines went into a later tile of the same item, which
-    /// sends them as one Harvest entry.
     Folded,
 }
 
@@ -637,16 +625,14 @@ pub struct Tile {
     /// computed or sent (decision 61).
     #[serde(default)]
     pub hours_override: Option<f64>,
-    /// The hours ✓ sent to Harvest, kept so the approved record reads true.
-    /// Cleared when the entry goes and the tile reopens (decision 61).
     #[serde(default)]
     pub sent_hours: Option<f64>,
     #[serde(default)]
-    pub harvest: Option<HarvestTarget>,
+    pub target: Option<TimeTarget>,
     #[serde(default)]
     pub status: TileStatus,
     #[serde(default)]
-    pub harvest_entry_id: Option<u64>,
+    pub entry_id: Option<String>,
     #[serde(default)]
     pub acted_ms: Option<i64>,
     /// The seconds the tile carried when it was acted on, frozen so the
@@ -663,22 +649,16 @@ pub struct Tile {
     /// one stays in `note` until then.
     #[serde(default)]
     pub more_note: Option<String>,
-    /// Harvest's hours for the item that day right after the last ✓, so time
-    /// typed into Harvest since is not proposed again.
     #[serde(default)]
-    pub harvest_at_send: Option<f64>,
+    pub logged_at_send: Option<f64>,
 }
 
-/// What an approved tile captured since its ✓ (decision 64), dealt again as
-/// a continuation whose ✓ adds to the same Harvest entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct More {
     pub seconds: i64,
-    /// Those seconds less what Harvest took on for the item since the ✓.
     pub computed_hours: f64,
     /// What the continuation proposes: the typed hours, else the computed.
     pub hours: f64,
-    /// The entry's hours now: Harvest's, else what ✓ sent.
     pub entry_hours: f64,
 }
 
@@ -1051,16 +1031,16 @@ impl State {
     /// The entry a ✓ made is gone: its tiles open again with what ✓ froze
     /// cleared, so they propose the current gap. A person's typed override
     /// stays (decision 61).
-    pub fn reopen_tiles_of_entry(&mut self, entry: u64) {
-        for t in self.tiles.values_mut().filter(|t| t.harvest_entry_id == Some(entry)) {
+    pub fn reopen_tiles_of_entry(&mut self, entry: &str) {
+        for t in self.tiles.values_mut().filter(|t| t.entry_id.as_deref() == Some(entry)) {
             t.status = TileStatus::Open;
-            t.harvest_entry_id = None;
+            t.entry_id = None;
             t.acted_ms = None;
             t.final_seconds = None;
             t.sent_hours = None;
             t.more_hours = None;
             t.more_note = None;
-            t.harvest_at_send = None;
+            t.logged_at_send = None;
         }
     }
 
@@ -1074,15 +1054,15 @@ impl State {
             note: None,
             hours_override: None,
             sent_hours: None,
-            harvest: None,
+            target: None,
             status: TileStatus::Open,
-            harvest_entry_id: None,
+            entry_id: None,
             acted_ms: None,
             final_seconds: None,
             folded_into: None,
             more_hours: None,
             more_note: None,
-            harvest_at_send: None,
+            logged_at_send: None,
         })
     }
 
@@ -1095,6 +1075,16 @@ impl State {
             }
         }
         self.live_seconds(item_id, date)
+    }
+
+    pub fn first_activity_ms(&self, item_id: &str, date: &str) -> Option<i64> {
+        self.sessions
+            .values()
+            .filter(|s| !s.ignored)
+            .flat_map(|s| s.spans.iter())
+            .filter(|sp| sp.item_id.as_deref() == Some(item_id) && sp.date == date)
+            .map(|sp| sp.first_ms)
+            .min()
     }
 
     /// [`State::tile_seconds`] as the sessions have it now, past any freeze.
@@ -1117,11 +1107,6 @@ impl State {
         })
     }
 
-    /// Fold an item's open tile on `from` into its open tile on `into`: the
-    /// time and the lines go with it, and one Harvest entry dated `into`
-    /// carries both. What it carries is what it proposed — its own hours if
-    /// the user set them, else the gap Harvest's entries that day left — so
-    /// no hour is sent twice. That freezes now as its `final_seconds`.
     pub fn fold_tile(&mut self, item_id: &str, from: &str, into: &str, now: i64) -> Result<(), String> {
         if !is_date(from) || !is_date(into) {
             return Err("a fold names two dates, YYYY-MM-DD".into());
@@ -1151,10 +1136,6 @@ impl State {
         Ok(())
     }
 
-    /// What a tile proposes when nobody typed its hours: the gap Harvest's
-    /// entries for its item that day left (decision 41), or a folded tile's
-    /// frozen gap, which is not reduced again (decision 60). To the
-    /// hundredth of an hour.
     pub fn computed_hours(&self, item_id: &str, date: &str) -> f64 {
         let folded = self.tiles.get(&format!("{item_id}@{date}")).is_some_and(|t| t.status == TileStatus::Folded);
         let captured = self.tile_seconds(item_id, date) as f64 / 3600.0;
@@ -1176,7 +1157,7 @@ impl State {
         let t = self.tiles.get(&format!("{item_id}@{date}"))?;
         match t.status {
             TileStatus::Open => None,
-            TileStatus::Approved => Some("is already in Harvest (sent)".into()),
+            TileStatus::Approved => Some("is already in Clockify (sent)".into()),
             TileStatus::Discarded => Some("was discarded".into()),
             TileStatus::Folded => Some(format!("was folded into {}", t.folded_into.as_deref().unwrap_or("a later day"))),
         }
@@ -1256,10 +1237,6 @@ impl State {
         Ok(())
     }
 
-    /// Type an open tile's hours at the owner's ask (decision 93), or with
-    /// `None` clear them back to computed. The tile is made when its item
-    /// has a card but no time that day. Nothing reaches Harvest before the
-    /// owner's ✓, and nothing changes on a refusal.
     pub fn set_hours(&mut self, item_id: &str, date: &str, hours: Option<f64>) -> Result<(), String> {
         if !is_date(date) {
             return Err("a tile names a YYYY-MM-DD date".into());
@@ -1437,15 +1414,6 @@ impl State {
         out
     }
 
-    /// A day's notes on an item, every kind, oldest first: what the Harvest
-    /// note summarises (proposal 43). The day's tile's lines are its own
-    /// whenever they were added — tiles stay open, so a line added to
-    /// yesterday's this morning is yesterday's; the memory notes kept on
-    /// the item itself count on the day they were taken. The only other
-    /// notes kept there are archived tiles' lines, whose day was sent or
-    /// discarded a week before, so none of them is any later day's work. A
-    /// memory file written several times that day is one note, as it stood
-    /// last.
     pub fn day_notes(&self, item_id: &str, date: &str, days: &dyn Days) -> Vec<Line> {
         let mut kept: Vec<&Line> = self
             .notes
@@ -1835,49 +1803,39 @@ impl State {
         e.issue_key.as_deref().and_then(|k| self.item_by_key(k)).map(|i| i.id.clone())
     }
 
-    /// The desk an entry with no issue belongs to: the one billing its
-    /// Harvest project.
     pub fn desk_for_entry(&self, e: &LoggedEntry) -> Option<String> {
         self.desks
             .values()
-            .find(|d| d.harvest.as_ref().is_some_and(|h| h.project_id == e.project_id))
+            .find(|d| d.target.as_ref().is_some_and(|h| h.workspace_id == e.workspace_id && h.project_id == e.project_id))
             .map(|d| d.id.clone())
     }
 
-    /// Hours Harvest already holds for an item on a day — leaving out the
-    /// entry this item's own tile created, which is the tile, not a gap.
     pub fn logged_hours(&self, item_id: &str, date: &str) -> f64 {
-        let own = self.tiles.get(&format!("{item_id}@{date}")).and_then(|t| t.harvest_entry_id);
-        self.harvest_logged
+        let own = self.tiles.get(&format!("{item_id}@{date}")).and_then(|t| t.entry_id.as_deref());
+        self.logged
             .get(date)
             .into_iter()
             .flatten()
-            .filter(|e| Some(e.id) != own && self.item_for_entry(e).as_deref() == Some(item_id))
+            .filter(|e| Some(e.id.as_str()) != own && self.item_for_entry(e).as_deref() == Some(item_id))
             .map(|e| e.hours)
             .sum()
     }
 
-    /// The entry an item's tile created, as Harvest last read it.
     pub fn own_entry(&self, item_id: &str, date: &str) -> Option<&LoggedEntry> {
-        let own = self.tiles.get(&format!("{item_id}@{date}")).and_then(|t| t.harvest_entry_id)?;
-        self.harvest_logged.get(date)?.iter().find(|e| e.id == own)
+        let own = self.tiles.get(&format!("{item_id}@{date}")).and_then(|t| t.entry_id.as_deref())?;
+        self.logged.get(date)?.iter().find(|e| e.id == own)
     }
 
-    /// Every hour Harvest holds for an item on a day, its own tile's included.
-    pub fn harvest_hours(&self, item_id: &str, date: &str) -> f64 {
+    pub fn tracked_hours(&self, item_id: &str, date: &str) -> f64 {
         self.logged_hours(item_id, date) + self.own_entry(item_id, date).map_or(0.0, |e| e.hours)
     }
 
-    /// An approved tile's continuation (decision 64): the time its sessions
-    /// ran after the ✓, less any hours Harvest took on for the item since.
-    /// `None` when that is under [`MORE_MIN_SECONDS`] and nobody typed its
-    /// hours, as a covered open tile closes itself.
     pub fn more(&self, item_id: &str, date: &str) -> Option<More> {
         let t = self.tiles.get(&format!("{item_id}@{date}")).filter(|t| t.status == TileStatus::Approved)?;
         let seconds = (self.live_seconds(item_id, date) - t.final_seconds.unwrap_or(0)).max(0);
-        let now = self.harvest_hours(item_id, date);
+        let now = self.tracked_hours(item_id, date);
         // A tile sent before the mark was kept measures from what ✓ sent.
-        let base = t.harvest_at_send.or(t.sent_hours.map(|s| s + self.logged_hours(item_id, date))).unwrap_or(now);
+        let base = t.logged_at_send.or(t.sent_hours.map(|s| s + self.logged_hours(item_id, date))).unwrap_or(now);
         let grew = (now - base).max(0.0);
         let computed = ((seconds as f64 / 3600.0 - grew).max(0.0) * 100.0).round() / 100.0;
         if t.more_hours.is_none() && computed * 3600.0 < MORE_MIN_SECONDS as f64 {
@@ -1894,21 +1852,18 @@ impl State {
             || self.more(item_id, date).is_some()
     }
 
-    /// The effective Harvest target of a tile: its own, else its desk's.
-    pub fn tile_target(&self, item_id: &str, date: &str) -> (Option<HarvestTarget>, bool) {
-        if let Some(h) = self.tiles.get(&format!("{item_id}@{date}")).and_then(|t| t.harvest.clone()) {
+    pub fn tile_target(&self, item_id: &str, date: &str) -> (Option<TimeTarget>, bool) {
+        if let Some(h) = self.tiles.get(&format!("{item_id}@{date}")).and_then(|t| t.target.clone()) {
             return (Some(h), false);
         }
         let desk = self.items.get(item_id).and_then(|i| i.desk_id.as_ref()).and_then(|d| self.desks.get(d));
-        (desk.and_then(|d| d.harvest.clone()), true)
+        (desk.and_then(|d| d.target.clone()), true)
     }
 
     pub fn is_timer_session(id: &str) -> bool {
         id.starts_with("timer-")
     }
 
-    /// Start the manual timer on an item, stopping any running one first —
-    /// one timer at a time, the way Harvest's own works.
     pub fn start_timer(&mut self, item_id: &str, now: i64, days: &dyn Days) -> bool {
         if !self.items.contains_key(item_id) {
             return false;
@@ -1976,12 +1931,44 @@ impl State {
         }
     }
 
+    pub fn switch_tracker(&mut self, first_day: &str, now: i64) -> Vec<Tile> {
+        let staying = |t: &Tile| t.date.as_str() >= first_day;
+        let kept_target = |t: &Tile| {
+            t.status == TileStatus::Folded
+                && t.folded_into.as_ref().is_some_and(|d| d.as_str() >= first_day && self.tiles.contains_key(&format!("{}@{d}", t.item_id)))
+        };
+        let going: Vec<(String, i64)> = self
+            .tiles
+            .values()
+            .filter(|t| !staying(t) && !kept_target(t))
+            .map(|t| (t.id.clone(), self.tile_seconds(&t.item_id, &t.date)))
+            .collect();
+        let mut out = vec![];
+        for (id, seconds) in going {
+            let Some(mut t) = self.tiles.remove(&id) else { continue };
+            t.final_seconds = t.final_seconds.or(Some(seconds));
+            t.acted_ms = t.acted_ms.or(Some(now));
+            if !t.lines.is_empty() {
+                let before = self.notes_ms(&t.item_id);
+                self.notes.entry(t.item_id.clone()).or_default().extend(t.lines.iter().cloned());
+                self.notes_moved(&t.item_id, before, now);
+            }
+            out.push(t);
+        }
+        for s in self.sessions.values_mut() {
+            s.spans.retain(|sp| sp.date.as_str() >= first_day);
+        }
+        self.logged.clear();
+        self.time_tracker = TIME_TRACKER.to_string();
+        out
+    }
+
     /// Move acted-on tiles past [`ARCHIVE_AFTER_MS`] out of the live state
     /// and drop sessions nothing open depends on. Returns the archived tiles
     /// for the caller to append to history, and whether anything at all was
     /// removed, so a pass that removed nothing leaves the state file alone.
     pub fn prune(&mut self, now: i64) -> (Vec<Tile>, bool) {
-        let before = (self.sessions.len(), self.pending_launches.len(), self.mailbox.len(), self.harvest_logged.len());
+        let before = (self.sessions.len(), self.pending_launches.len(), self.mailbox.len(), self.logged.len());
         let mut old: Vec<String> = self
             .tiles
             .values()
@@ -2030,9 +2017,9 @@ impl State {
         });
         if let Some(cutoff) = chrono::DateTime::from_timestamp_millis(now - 14 * 86_400_000) {
             let cutoff = cutoff.date_naive().to_string();
-            self.harvest_logged.retain(|d, _| d.as_str() >= cutoff.as_str());
+            self.logged.retain(|d, _| d.as_str() >= cutoff.as_str());
         }
-        let after = (self.sessions.len(), self.pending_launches.len(), self.mailbox.len(), self.harvest_logged.len());
+        let after = (self.sessions.len(), self.pending_launches.len(), self.mailbox.len(), self.logged.len());
         let changed = !archived.is_empty() || after != before;
         (archived, changed)
     }
@@ -2228,7 +2215,7 @@ mod tests {
     }
 
     #[test]
-    fn time_after_a_send_is_a_continuation_less_what_harvest_took_on_since() {
+    fn time_after_a_send_is_a_continuation_less_what_the_tracker_took_on_since() {
         let mut st = State::default();
         let issue = IssueRef { key: "ABC-1".into(), ..Default::default() };
         let w = st.create_item("x", Some(issue), D0);
@@ -2243,10 +2230,10 @@ mod tests {
         t.final_seconds = Some(3600);
         t.sent_hours = Some(1.5);
         t.hours_override = Some(1.5);
-        t.harvest_entry_id = Some(7);
+        t.entry_id = Some("7".into());
         t.acted_ms = Some(D0 + 10 * H);
-        let entry = |id, hours| LoggedEntry { id, hours, issue_key: Some("ABC-1".into()), ..Default::default() };
-        st.harvest_logged.insert("2026-10-22".into(), vec![entry(7, 1.5)]);
+        let entry = |id: u32, hours| LoggedEntry { id: id.to_string(), hours, issue_key: Some("ABC-1".into()), ..Default::default() };
+        st.logged.insert("2026-10-22".into(), vec![entry(7, 1.5)]);
         let on = |st: &mut State, ms| {
             let mut s = st.sessions.remove("s").unwrap();
             record_activity(&mut s, ms, &UtcDays);
@@ -2260,22 +2247,19 @@ mod tests {
         assert_eq!((m.seconds, m.hours, m.entry_hours), (7200, 2.0, 1.5), "the time after the ✓, whatever the ✓ sent");
         assert!(st.waiting(&w, "2026-10-22"));
         assert_eq!(st.tile_seconds(&w, "2026-10-22"), 3600, "the approved record keeps what it sent");
-        // A tile sent before the mark was kept: the entry raised in Harvest
-        // since its ✓ still counts.
-        st.harvest_logged.insert("2026-10-22".into(), vec![entry(7, 2.5)]);
+        st.logged.insert("2026-10-22".into(), vec![entry(7, 2.5)]);
         assert_eq!(st.more(&w, "2026-10-22").unwrap().hours, 1.0);
-        st.harvest_logged.insert("2026-10-22".into(), vec![entry(7, 1.5)]);
-        // An hour typed into Harvest since the ✓ is not proposed again.
-        st.tile_mut(&w, "2026-10-22").harvest_at_send = Some(1.5);
-        st.harvest_logged.insert("2026-10-22".into(), vec![entry(7, 1.5), entry(8, 0.5)]);
+        st.logged.insert("2026-10-22".into(), vec![entry(7, 1.5)]);
+        st.tile_mut(&w, "2026-10-22").logged_at_send = Some(1.5);
+        st.logged.insert("2026-10-22".into(), vec![entry(7, 1.5), entry(8, 0.5)]);
         assert_eq!(st.more(&w, "2026-10-22").unwrap().hours, 1.5);
-        st.harvest_logged.insert("2026-10-22".into(), vec![entry(7, 3.5)]);
-        assert_eq!(st.more(&w, "2026-10-22"), None, "the entry raised in Harvest covers it");
+        st.logged.insert("2026-10-22".into(), vec![entry(7, 3.5)]);
+        assert_eq!(st.more(&w, "2026-10-22"), None, "the entry raised in Clockify covers it");
         st.tile_mut(&w, "2026-10-22").more_hours = Some(0.25);
         assert_eq!(st.more(&w, "2026-10-22").unwrap().hours, 0.25, "typed hours are the person's call");
         let (archived, _) = st.prune(D0 + 8 * DAY);
         assert!(archived.is_empty() && st.sessions.contains_key("s"), "a waiting continuation is neither archived nor loses its sessions");
-        st.reopen_tiles_of_entry(7);
+        st.reopen_tiles_of_entry("7");
         assert_eq!(st.tiles[&format!("{w}@2026-10-22")].more_hours, None);
     }
 
@@ -2327,15 +2311,77 @@ mod tests {
     }
 
     #[test]
-    fn a_tile_falls_back_to_its_desks_harvest_target() {
+    fn the_tracker_switch_archives_the_days_before_it_and_keeps_this_weeks_tiles() {
         let mut st = State::default();
-        let target = HarvestTarget { account_id: 1, project_id: 2, task_id: 3, label: "C / P / T".into() };
-        let k = st.put_desk(Desk { name: "A".into(), harvest: Some(target.clone()), ..Default::default() }, D0);
+        let a = st.create_item("a", None, D0);
+        let mut s = session("s");
+        s.item_id = Some(a.clone());
+        for at in [D0 + 9 * H, D0 + 10 * H, D0 + DAY + 9 * H, D0 + DAY + 11 * H, D0 + 4 * DAY + 9 * H, D0 + 4 * DAY + 10 * H] {
+            record_activity(&mut s, at, &UtcDays);
+        }
+        st.sessions.insert("s".into(), s);
+        st.add_line(&a, "2026-10-22", "sent line", "agent", D0 + 9 * H);
+        st.add_line(&a, "2026-10-23", "covered line", "agent", D0 + DAY + 9 * H);
+        st.add_line(&a, "2026-10-26", "this week", "agent", D0 + 4 * DAY + 9 * H);
+        {
+            let t = st.tile_mut(&a, "2026-10-22");
+            t.status = TileStatus::Approved;
+            t.entry_id = Some("7".into());
+            t.acted_ms = Some(D0 + 11 * H);
+            t.final_seconds = Some(3600);
+        }
+        let folded = st.tile_mut(&a, "2026-10-24");
+        folded.status = TileStatus::Folded;
+        folded.folded_into = Some("2026-10-26".into());
+        folded.final_seconds = Some(1800);
+        st.logged.insert("2026-10-23".into(), vec![LoggedEntry { id: "e".into(), hours: 2.0, ..Default::default() }]);
+        let now = D0 + 6 * DAY;
+        let gone = st.switch_tracker("2026-10-26", now);
+        let mut dates: Vec<&str> = gone.iter().map(|t| t.date.as_str()).collect();
+        dates.sort();
+        assert_eq!(dates, ["2026-10-22", "2026-10-23"]);
+        let covered = gone.iter().find(|t| t.date == "2026-10-23").unwrap();
+        assert_eq!((covered.final_seconds, covered.acted_ms, covered.status.clone()), (Some(2 * 3600), Some(now), TileStatus::Open));
+        assert_eq!(gone.iter().find(|t| t.date == "2026-10-22").unwrap().final_seconds, Some(3600), "a sent tile keeps what it froze");
+        let notes: Vec<&str> = st.notes[&a].iter().map(|l| l.text.as_str()).collect();
+        assert!(notes.contains(&"sent line") && notes.contains(&"covered line"), "{notes:?}");
+        assert!(st.tiles.contains_key(&format!("{a}@2026-10-26")) && st.tiles.contains_key(&format!("{a}@2026-10-24")), "this week's tile and the tile folded into it stay");
+        assert!(st.sessions["s"].spans.iter().all(|sp| sp.date.as_str() >= "2026-10-26"));
+        assert_eq!(st.tile_seconds(&a, "2026-10-26"), 3600 + 1800);
+        assert!(st.logged.is_empty());
+        assert_eq!(st.time_tracker, TIME_TRACKER);
+        assert!(st.tile_keys().iter().all(|(_, d)| d.as_str() >= "2026-10-24"), "no day before the switch deals a tile");
+        assert!(st.waiting(&a, "2026-10-26"));
+    }
+
+    #[test]
+    fn an_items_first_activity_on_a_day_is_its_earliest_span() {
+        let mut st = State::default();
+        let a = st.create_item("a", None, D0);
+        for (sid, at) in [("s1", D0 + 11 * H), ("s2", D0 + 9 * H), ("s3", D0 + DAY + 7 * H)] {
+            let mut s = session(sid);
+            s.item_id = Some(a.clone());
+            record_activity(&mut s, at, &UtcDays);
+            record_activity(&mut s, at + H, &UtcDays);
+            st.sessions.insert(sid.into(), s);
+        }
+        assert_eq!(st.first_activity_ms(&a, "2026-10-22"), Some(D0 + 9 * H));
+        assert_eq!(st.first_activity_ms(&a, "2026-10-23"), Some(D0 + DAY + 7 * H));
+        assert_eq!(st.first_activity_ms(&a, "2026-10-24"), None);
+        st.sessions.get_mut("s2").unwrap().ignored = true;
+        assert_eq!(st.first_activity_ms(&a, "2026-10-22"), Some(D0 + 11 * H));
+    }
+
+    #[test]
+    fn a_tile_falls_back_to_its_desks_time_target() {
+        let mut st = State::default();
+        let target = TimeTarget { workspace_id: "w1".into(), project_id: "p2".into(), task_id: Some("t3".into()), label: "C / P / T".into() };
+        let k = st.put_desk(Desk { name: "A".into(), target: Some(target.clone()), ..Default::default() }, D0);
         let w = st.create_item("x", None, D0);
         st.items.get_mut(&w).unwrap().desk_id = Some(k);
         assert_eq!(st.tile_target(&w, "2026-10-22"), (Some(target), true));
-        let own = HarvestTarget { account_id: 1, project_id: 9, task_id: 3, label: "other".into() };
-        st.tile_mut(&w, "2026-10-22").harvest = Some(own.clone());
+        let own = TimeTarget { workspace_id: "w1".into(), project_id: "p9".into(), task_id: None, label: "other".into() };
+        st.tile_mut(&w, "2026-10-22").target = Some(own.clone());
         assert_eq!(st.tile_target(&w, "2026-10-22"), (Some(own), false));
     }
 
@@ -2344,10 +2390,10 @@ mod tests {
         let mut st = State::default();
         let issue = IssueRef { key: "ABC-1".into(), ..Default::default() };
         let w = st.create_item("x", Some(issue), D0);
-        let entry = |id, key: Option<&str>, hours| LoggedEntry { id, issue_key: key.map(str::to_string), hours, ..Default::default() };
-        st.harvest_logged.insert("2026-10-22".into(), vec![entry(1, Some("ABC-1"), 1.5), entry(2, Some("ABC-1"), 0.5), entry(3, None, 2.0), entry(4, Some("ZZ-9"), 3.0)]);
+        let entry = |id: u32, key: Option<&str>, hours| LoggedEntry { id: id.to_string(), issue_key: key.map(str::to_string), hours, ..Default::default() };
+        st.logged.insert("2026-10-22".into(), vec![entry(1, Some("ABC-1"), 1.5), entry(2, Some("ABC-1"), 0.5), entry(3, None, 2.0), entry(4, Some("ZZ-9"), 3.0)]);
         assert_eq!(st.logged_hours(&w, "2026-10-22"), 2.0);
-        st.tile_mut(&w, "2026-10-22").harvest_entry_id = Some(2);
+        st.tile_mut(&w, "2026-10-22").entry_id = Some("2".into());
         assert_eq!(st.logged_hours(&w, "2026-10-22"), 1.5, "the tile's own entry is not a gap");
         assert_eq!(st.logged_hours(&w, "2026-10-21"), 0.0);
     }

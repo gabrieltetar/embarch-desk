@@ -1,6 +1,6 @@
 # embarch-desk
 
-The service behind EmbArch's **Desk** tab: work items that join a Linear issue to its GitHub PRs, the Claude Code sessions that worked on it, its bench activity and its time — and day tiles you send to Harvest with a ✓.
+The service behind EmbArch's **Desk** tab: work items that join a Linear issue to its GitHub PRs, the Claude Code sessions that worked on it, its bench activity and its time — and day tiles you send to Clockify with a ✓.
 
 One binary, three roles: `embarch-desk serve` (a systemd user service on `127.0.0.1:4891`), `embarch-desk hook` (what the Claude Code plugin's hooks run), `embarch-desk mcp` (the agent-facing tools). The UI is [embarch-ui](https://github.com/gabrieltetar/embarch-ui)'s Desk tab.
 
@@ -23,7 +23,7 @@ On the Desk tab, **Connectors**, or from a shell with the token on stdin:
 
 ```sh
 embarch-desk connect linear <workspace>   < key    # Linear: Settings → Security & access → Personal API keys
-embarch-desk connect harvest <name>       < token  # id.getharvest.com/developers → personal access token
+embarch-desk connect clockify <name>      < key    # Clockify: Profile settings → API → Generate
 ```
 
 GitHub needs nothing if `gh` is logged in.
