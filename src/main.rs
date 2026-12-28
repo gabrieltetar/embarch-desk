@@ -14,6 +14,7 @@ mod events;
 mod files;
 mod github;
 mod hook;
+mod images;
 mod inspect;
 mod linear;
 mod linear_mcp;

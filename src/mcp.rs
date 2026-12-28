@@ -241,8 +241,21 @@ pub struct ReviseDraftParams {
     /// For a github_replies draft: the review comment id of the one reply to replace (whole). Required there; not used otherwise.
     #[serde(default)]
     pub comment_id: Option<u64>,
-    /// The new text of that section or reply, or the text to append, in Markdown.
+    #[serde(default)]
+    #[schemars(description = "The new text of that section or reply, or the text to append, in Markdown. May be left empty when only `images` changes.")]
     pub text: String,
+    #[serde(default)]
+    #[schemars(description = "Replaces every image of a comment or issue draft with this list (an empty list removes them all); omit it to keep the draft's images as they are. Same shape and placeholders as when the draft was made; an image no text names gets its {{image:N}} appended at the end.")]
+    pub images: Option<Vec<ImageParam>>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+pub struct ImageParam {
+    #[schemars(description = "Absolute local path of a PNG, JPEG, GIF or WebP file of at most 10 MiB; a Windows file is under /mnt/c/... The desk keeps its own copy at once, so the original may move afterwards.")]
+    pub path: String,
+    #[serde(default)]
+    #[schemars(description = "The image's alt text in Linear; omit it to use the file name.")]
+    pub alt: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -272,6 +285,9 @@ pub struct CommentDraftParams {
     /// The desk session id from this session's context, so the draft shows on its card.
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Images to show inline, numbered from 1 in this order. Write {{image:1}}, {{image:2}}... in body or a reply where each goes; one no text names is appended at the end of body. On Send each is uploaded to Linear and its placeholder becomes ![alt](url).")]
+    pub images: Vec<ImageParam>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -304,6 +320,9 @@ pub struct IssueDraftParams {
     /// The desk session id from this session's context.
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Images to show inline, numbered from 1 in this order. Write {{image:1}}, {{image:2}}... in the description where each goes; one it does not name is appended at the end. On Send each is uploaded to Linear and its placeholder becomes ![alt](url).")]
+    pub images: Vec<ImageParam>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -647,25 +666,26 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Propose a comment on a Linear issue, or a thread of them (replies), or a reply in an existing thread (reply_to). On a work desk nothing is posted: the draft waits on the user's Desk tab, where they edit it if they want and press Send, so tell the user it is waiting there. A desk set to write directly posts it at once and the reply says so.")]
+    #[tool(description = "Propose a comment on a Linear issue, or a thread of them (replies), or a reply in an existing thread (reply_to), optionally with images: local files given in `images` and placed with {{image:N}} placeholders, checked and copied by the desk now, uploaded to Linear only on Send (a failed upload posts nothing). On a work desk nothing is posted: the draft waits on the user's Desk tab, where they edit it if they want and press Send, so tell the user it is waiting there. A desk set to write directly posts it at once and the reply says so.")]
     async fn linear_draft_comment(&self, Parameters(p): Parameters<CommentDraftParams>) -> Result<CallToolResult, McpError> {
         let body = json!({ "kind": "linear_comment", "issue_key": p.issue_key, "body": p.body, "reply_to": p.reply_to,
-                           "replies": p.replies, "session_id": p.session_id });
+                           "replies": p.replies, "session_id": p.session_id, "images": p.images });
         match self.client.post("/drafts", body).await {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
     }
 
-    #[tool(description = "Revise a draft you proposed that is still waiting on the user's Desk tab, without disturbing what the user edited there: give the heading of one section to replace (its heading stays) or none to append text at the end. It is applied to your own version and to the user's current text, so their other edits survive. If the user changed the section you ask to replace, nothing is changed and the reply says what collided: revise another section, append, or ask them. For a github_replies draft give `comment_id` (the reply's review comment) instead of a section: that one reply is replaced and the others are untouched; a reply the user edited or that is already posted is refused. Only a draft still waiting can be revised.")]
+    #[tool(description = "Revise a draft you proposed that is still waiting on the user's Desk tab, without disturbing what the user edited there: give the heading of one section to replace (its heading stays) or none to append text at the end. It is applied to your own version and to the user's current text, so their other edits survive. If the user changed the section you ask to replace, nothing is changed and the reply says what collided: revise another section, append, or ask them. For a github_replies draft give `comment_id` (the reply's review comment) instead of a section: that one reply is replaced and the others are untouched; a reply the user edited or that is already posted is refused. A comment or issue draft keeps its images unless `images` is given, which replaces them all. Only a draft still waiting can be revised.")]
     async fn desk_revise_draft(&self, Parameters(p): Parameters<ReviseDraftParams>) -> Result<CallToolResult, McpError> {
-        match self.client.post(&format!("/drafts/{}/revise", p.draft_id), json!({ "section": p.section, "comment_id": p.comment_id, "text": p.text })).await {
+        let body = json!({ "section": p.section, "comment_id": p.comment_id, "text": p.text, "images": p.images });
+        match self.client.post(&format!("/drafts/{}/revise", p.draft_id), body).await {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
     }
 
-    #[tool(description = "A draft in any state (waiting, sent or discarded): its text as the user has it, `agent_body` (your last version, which only your revisions move), and `owner_diff`, the lines the user removed (-) and added (+) against your version, so after a Send it is what they changed before sending, to learn from. `versions` lists every agent revision and owner edit (number, who, when, text). Name `from_version` and/or `to_version` to get `version_diff`, the diff between any two of them.")]
+    #[tool(description = "A draft in any state (waiting, sent or discarded): its text as the user has it, `agent_body` (your last version, which only your revisions move), and `owner_diff`, the lines the user removed (-) and added (+) against your version, so after a Send it is what they changed before sending, to learn from. `versions` lists every agent revision and owner edit (number, who, when, text). Name `from_version` and/or `to_version` to get `version_diff`, the diff between any two of them. `images` lists a comment or issue draft's images: each one's placeholder number `n`, file name, alt, size and, once sent, the `asset_url` Linear gave it.")]
     async fn desk_get_draft(&self, Parameters(p): Parameters<GetDraftParams>) -> Result<CallToolResult, McpError> {
         let mut q = vec![];
         if let Some(n) = p.from_version {
@@ -691,9 +711,9 @@ impl DeskMcp {
         }
     }
 
-    #[tool(description = "Propose a new Linear issue. On a work desk nothing is created: the draft waits on the user's Desk tab for their Send (a desk set to write directly creates it at once and the reply says so). If this session's work item has no issue yet, the new issue is attached to it once sent.")]
+    #[tool(description = "Propose a new Linear issue, optionally with images: local files given in `images` and placed in the description with {{image:N}} placeholders, checked and copied by the desk now, uploaded to Linear only on Send (a failed upload creates nothing). On a work desk nothing is created: the draft waits on the user's Desk tab for their Send (a desk set to write directly creates it at once and the reply says so). If this session's work item has no issue yet, the new issue is attached to it once sent.")]
     async fn linear_draft_issue(&self, Parameters(p): Parameters<IssueDraftParams>) -> Result<CallToolResult, McpError> {
-        let body = json!({ "kind": "linear_issue", "team_key": p.team_key, "title": p.title, "body": p.description, "session_id": p.session_id, "project": p.project });
+        let body = json!({ "kind": "linear_issue", "team_key": p.team_key, "title": p.title, "body": p.description, "session_id": p.session_id, "project": p.project, "images": p.images });
         match self.client.post("/drafts", body).await {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -851,6 +871,23 @@ mod tests {
         assert_eq!(kinds(json!({ "kind": "text", "text": "hi", "name": "n", "size": 2 }))[0]["text"], "hi");
         let f = kinds(json!({ "kind": "file", "path": "/d/ABC-1/x.pdf", "mime": "application/pdf", "name": "x.pdf", "size": 9 }));
         assert!(f[0]["text"].as_str().unwrap().contains("/d/ABC-1/x.pdf"), "{f}");
+    }
+
+    #[test]
+    fn the_issue_and_comment_drafts_take_images_by_path_and_a_revision_may_change_only_them() {
+        let tools = DeskMcp::linear_router().list_all();
+        let schema = |name: &str| serde_json::to_value(&tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tool {name}")).input_schema).unwrap();
+        for name in ["linear_draft_issue", "linear_draft_comment", "desk_revise_draft"] {
+            let s = schema(name);
+            let text = s.to_string();
+            assert!(s["properties"]["images"].is_object(), "{name}: {s}");
+            assert!(text.contains("\"path\"") && text.contains("\"alt\"") && text.contains("10 MiB"), "{name}: {s}");
+            assert!(!s["required"].as_array().into_iter().flatten().any(|r| r == "images"), "{name}: images are optional");
+        }
+        assert!(schema("linear_draft_issue").to_string().contains("{{image:1}}"));
+        assert_eq!(schema("desk_revise_draft")["required"], json!(["draft_id"]));
+        let p: ReviseDraftParams = serde_json::from_value(json!({ "draft_id": "d1", "images": [{ "path": "/tmp/a.png" }] })).unwrap();
+        assert_eq!((p.text.as_str(), p.images.unwrap()[0].alt.is_none()), ("", true));
     }
 
     #[test]

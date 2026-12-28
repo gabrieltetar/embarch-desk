@@ -991,13 +991,7 @@ pub async fn create_issue(
             let Some(team_id) = linear_mcp::team_id(acct, team_key).await? else { continue };
             return linear_mcp::create_issue(acct, &team_id, title, description, project_id).await;
         }
-        let d = gql(
-            acct,
-            "query($k: String!) { teams(filter: { key: { eqIgnoreCase: $k } }) { nodes { id key } } }",
-            json!({ "k": team_key }),
-        )
-        .await?;
-        let Some(team) = d["teams"]["nodes"].as_array().and_then(|n| n.first().cloned()) else { continue };
+        let Some(team) = gql_team(acct, team_key).await? else { continue };
         let d = gql(
             acct,
             "mutation($t: String!, $title: String!, $d: String, $p: String) { issueCreate(input: { teamId: $t, title: $title, description: $d, projectId: $p }) \
@@ -1012,6 +1006,83 @@ pub async fn create_issue(
         return Ok((i["identifier"].as_str().unwrap_or_default().into(), i["url"].as_str().unwrap_or_default().into()));
     }
     bail!("no connected Linear workspace has a team {team_key}")
+}
+
+async fn gql_team(acct: &Account, team_key: &str) -> Result<Option<Value>> {
+    let d = gql(acct, "query($k: String!) { teams(filter: { key: { eqIgnoreCase: $k } }) { nodes { id key } } }", json!({ "k": team_key })).await?;
+    Ok(d["teams"]["nodes"].as_array().and_then(|n| n.first().cloned()))
+}
+
+pub async fn account_with_issue<'a>(accounts: &'a [Account], key: &str) -> Result<&'a Account> {
+    first_with(accounts, key, |acct| async move {
+        let has = if acct.mcp.is_some() { linear_mcp::issue_ref(acct, key, 0).await?.is_some() } else { gql_issue_id(acct, key).await?.is_some() };
+        Ok(has.then_some(acct))
+    })
+    .await
+}
+
+pub async fn account_with_team<'a>(accounts: &'a [Account], team_key: &str) -> Result<&'a Account> {
+    for acct in accounts {
+        let has = if acct.mcp.is_some() { linear_mcp::team_id(acct, team_key).await?.is_some() } else { gql_team(acct, team_key).await?.is_some() };
+        if has {
+            return Ok(acct);
+        }
+    }
+    bail!("no connected Linear workspace has a team {team_key}")
+}
+
+pub const UPLOAD_CACHE_CONTROL: &str = "public, max-age=31536000";
+
+pub async fn upload_image(acct: &Account, name: &str, mime: &str, bytes: Vec<u8>) -> Result<String> {
+    if acct.mcp.is_some() {
+        return linear_mcp::upload_image(acct, name, mime, bytes).await;
+    }
+    let d = gql(
+        acct,
+        "mutation($ct: String!, $name: String!, $size: Int!) { fileUpload(contentType: $ct, filename: $name, size: $size) \
+         { success uploadFile { uploadUrl assetUrl headers { key value } } } }",
+        json!({ "ct": mime, "name": name, "size": bytes.len() }),
+    )
+    .await?;
+    if d["fileUpload"]["success"].as_bool() != Some(true) {
+        bail!("linear ({}): Linear refused the upload of {name}", acct.label);
+    }
+    let f = &d["fileUpload"]["uploadFile"];
+    let (Some(put), Some(asset)) = (f["uploadUrl"].as_str(), f["assetUrl"].as_str()) else {
+        bail!("linear ({}): Linear's answer to the upload of {name} has no uploadUrl or assetUrl", acct.label);
+    };
+    let mut headers = vec![("Cache-Control".to_string(), UPLOAD_CACHE_CONTROL.to_string())];
+    headers.extend(header_pairs(&f["headers"]));
+    put_upload(&acct.label, put, mime, &headers, bytes).await?;
+    Ok(asset.to_string())
+}
+
+pub(crate) fn header_pairs(v: &Value) -> Vec<(String, String)> {
+    let text = |x: &Value| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string());
+    match v {
+        Value::Array(rows) => rows
+            .iter()
+            .filter_map(|h| Some((h["key"].as_str().or(h["name"].as_str())?.to_string(), text(&h["value"]))))
+            .collect(),
+        Value::Object(m) => m.iter().map(|(k, x)| (k.clone(), text(x))).collect(),
+        _ => vec![],
+    }
+}
+
+pub(crate) async fn put_upload(label: &str, url: &str, mime: &str, headers: &[(String, String)], bytes: Vec<u8>) -> Result<()> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+    let mut map = HeaderMap::new();
+    map.insert(CONTENT_TYPE, HeaderValue::from_str(mime)?);
+    for (k, v) in headers {
+        map.insert(HeaderName::from_bytes(k.as_bytes())?, HeaderValue::from_str(v)?);
+    }
+    let resp = http().put(url).headers(map).body(bytes).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let why = resp.text().await.unwrap_or_default();
+        bail!("linear ({label}): the upload host answered HTTP {status}: {}", why.chars().take(300).collect::<String>());
+    }
+    Ok(())
 }
 
 /// The state Start work moves an issue to: the team's "In Progress", else

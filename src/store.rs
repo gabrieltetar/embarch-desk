@@ -722,6 +722,21 @@ pub struct Draft {
     /// field existed: read it through `history`.
     #[serde(default)]
     pub versions: Vec<DraftVersion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<DraftImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DraftImage {
+    pub n: u32,
+    pub name: String,
+    pub source: String,
+    pub path: String,
+    pub mime: String,
+    pub size: u64,
+    pub alt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_url: Option<String>,
 }
 
 /// One version of a draft's text, and who left it.

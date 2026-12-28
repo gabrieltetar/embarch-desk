@@ -5,7 +5,7 @@ use crate::db::Db;
 use crate::events::{self, HookEvent};
 use crate::store::{self, Days, LocalDays, TimeTarget, MailboxEntry, PendingLaunch, RealGit, State, TakeError, TileStatus};
 use crate::clockify as tracker;
-use crate::{brief, draftedit, github, linear, linear_mcp, localrepo, mcpreg, refs, uri};
+use crate::{brief, draftedit, github, images, linear, linear_mcp, localrepo, mcpreg, refs, uri};
 use axum::extract::{Path, Query, State as Ax};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -2009,6 +2009,8 @@ struct NewDraft {
     /// Replies posted under a comment draft, in order, by the same Send (75).
     #[serde(default)]
     replies: Vec<String>,
+    #[serde(default)]
+    images: Vec<images::Proposed>,
 }
 
 /// The id of the Project called `name` in team `team_key`, from
@@ -2070,7 +2072,7 @@ async fn create_draft(Ax(app): Ax<Shared>, headers: HeaderMap, Json(b): Json<New
     } else {
         (None, None, vec![])
     };
-    if b.body.trim().is_empty() && b.kind == "linear_comment" {
+    if b.body.trim().is_empty() && b.kind == "linear_comment" && b.images.is_empty() {
         return Err(bad("an empty comment"));
     }
     let reply_to = clean(&b.reply_to);
@@ -2080,19 +2082,30 @@ async fn create_draft(Ax(app): Ax<Shared>, headers: HeaderMap, Json(b): Json<New
     if b.replies.iter().any(|r| r.trim().is_empty()) {
         return Err(bad("an empty reply"));
     }
+    if !b.images.is_empty() && !takes_images(&b.kind) {
+        return Err(bad("only a comment or issue draft takes images"));
+    }
+    let checked = images::check_all(&b.images).map_err(bad)?;
+    let replies: Vec<String> = b.replies.iter().map(|r| r.trim().to_string()).collect();
+    let texts: Vec<&str> = std::iter::once(b.body.trim()).chain(replies.iter().map(String::as_str)).collect();
+    if let Some(n) = images::dangling(&texts, checked.len()) {
+        return Err(bad(images::dangling_message(n, checked.len())));
+    }
+    let body = images::place_unnamed(b.body.trim(), &replies, checked.len());
     // An edit remembers the description it was drafted against, so a Send
     // after someone else changed the issue cannot overwrite their change.
     let base = match (b.kind.as_str(), issue_key.as_deref()) {
         ("linear_edit", Some(k)) => Some(described(&linear::read_issue(&linear_accounts()?, k, 0).await?)),
         _ => None,
     };
-    let id = app.db.write(|st| {
+    let id = app.db.write(|st| st.new_id("d"));
+    let stored = images::store(app.db.dir(), &id, checked).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the images could not be kept with the draft: {e:#}")))?;
+    app.db.write(|st| {
         let item_id = issue_key
             .as_deref()
             .and_then(|k| st.item_by_key(k).map(|i| i.id.clone()))
             .or_else(|| b.session_id.as_deref().and_then(|s| st.sessions.get(s)).and_then(|s| s.item_id.clone()));
-        let id = st.new_id("d");
-        let first_text = if b.kind == "github_replies" { store::render_replies(&gh_replies) } else { b.body.trim().to_string() };
+        let first_text = if b.kind == "github_replies" { store::render_replies(&gh_replies) } else { body.clone() };
         st.drafts.insert(
             id.clone(),
             store::Draft {
@@ -2101,23 +2114,23 @@ async fn create_draft(Ax(app): Ax<Shared>, headers: HeaderMap, Json(b): Json<New
                 issue_key,
                 team_key,
                 title,
-                body: b.body.trim().to_string(),
+                body: body.clone(),
                 item_id,
                 created_ms: now,
                 status: "open".into(),
                 url: None,
                 project_id,
                 reply_to,
-                replies: b.replies.iter().map(|r| r.trim().to_string()).collect(),
+                replies,
                 base,
                 repo,
                 pr,
                 gh_replies,
-                agent_body: Some(b.body.trim().to_string()),
+                agent_body: Some(body.clone()),
                 versions: vec![store::DraftVersion { n: 1, by: "agent".into(), at_ms: now, text: first_text }],
+                images: stored,
             },
         );
-        id
     });
     // A desk set to write directly sends what the agent proposed at once;
     // any other desk leaves it waiting (the invariant: no agent tool sends
@@ -2130,7 +2143,20 @@ async fn create_draft(Ax(app): Ax<Shared>, headers: HeaderMap, Json(b): Json<New
         }
         return Ok(Json(v));
     }
-    Ok(Json(json!({ "draft_id": id, "status": "waiting for the user's Send on the Desk tab; nothing was posted" })))
+    let mut v = json!({ "draft_id": id, "status": "waiting for the user's Send on the Desk tab; nothing was posted" });
+    let listed = app.db.read(|st| st.drafts.get(&id).map(|d| image_rows(&d.images)).unwrap_or_default());
+    if !listed.is_empty() {
+        v["images"] = json!(listed);
+    }
+    Ok(Json(v))
+}
+
+fn takes_images(kind: &str) -> bool {
+    matches!(kind, "linear_comment" | "linear_issue")
+}
+
+fn image_rows(list: &[store::DraftImage]) -> Vec<Value> {
+    list.iter().map(|i| json!({ "placeholder": images::placeholder(i.n), "name": i.name, "alt": i.alt, "size": i.size, "mime": i.mime })).collect()
 }
 
 /// The shape of a `github_replies` draft, checked before it is stored: an
@@ -2249,7 +2275,10 @@ struct Revision {
     #[serde(default)]
     section: Option<String>,
     /// The new text of the section, or the text to append.
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    images: Option<Vec<images::Proposed>>,
 }
 
 /// A session's revision of its own pending draft (EMB-165): applied to the
@@ -2257,35 +2286,75 @@ struct Revision {
 /// body. A revision the owner's edit stands in the way of is a 409 naming
 /// what collided, and changes nothing.
 async fn revise_draft(Ax(app): Ax<Shared>, Path(id): Path<String>, Json(b): Json<Revision>) -> ApiResult {
-    if b.text.trim().is_empty() {
+    if b.text.trim().is_empty() && b.images.is_none() {
         return Err(bad("an empty revision"));
     }
     if b.comment_id.is_some() && b.section.is_some() {
         return Err(bad("a reply is replaced whole: give comment_id or section, not both"));
     }
-    let change = match b.section.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => draftedit::Change::Section { name, text: &b.text },
-        None => draftedit::Change::Append(&b.text),
+    let change = match (b.text.trim().is_empty(), b.section.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+        (true, _) => None,
+        (false, Some(name)) => Some(draftedit::Change::Section { name, text: &b.text }),
+        (false, None) => Some(draftedit::Change::Append(&b.text)),
+    };
+    let fresh = match &b.images {
+        Some(list) => {
+            let kind = app.db.read(|st| st.drafts.get(&id).filter(|d| d.status == "open").map(|d| d.kind.clone())).ok_or_else(|| missing("no open draft with that id"))?;
+            if !takes_images(&kind) {
+                return Err(bad("only a comment or issue draft takes images"));
+            }
+            let checked = images::check_all(list).map_err(bad)?;
+            Some(images::store(app.db.dir(), &id, checked).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the images could not be kept with the draft: {e:#}")))?)
+        }
+        None => None,
     };
     let out = app.db.write(|st| {
         let d = st.drafts.get_mut(&id).filter(|d| d.status == "open").ok_or_else(|| missing("no open draft with that id"))?;
         if d.kind == "github_replies" {
-            return revise_reply(d, b.comment_id, b.text.trim());
+            return revise_reply(d, b.comment_id, b.text.trim()).map(|kept| (kept, vec![]));
         }
         if b.comment_id.is_some() {
             return Err(bad("comment_id names a reply of a github_replies draft; this draft has none"));
         }
         let agent = d.agent_body.clone().unwrap_or_else(|| d.body.clone());
-        let (a, o) = draftedit::revise(&agent, &d.body, &change).map_err(|r| match r {
-            draftedit::Refusal::Section(m) => bad(m),
-            c => ApiError(StatusCode::CONFLICT, c.message()),
-        })?;
-        d.push_version("agent", a.clone(), now_ms());
+        let (mut a, mut o) = match &change {
+            Some(c) => draftedit::revise(&agent, &d.body, c).map_err(|r| match r {
+                draftedit::Refusal::Section(m) => bad(m),
+                c => ApiError(StatusCode::CONFLICT, c.message()),
+            })?,
+            None => (agent.clone(), d.body.clone()),
+        };
+        let count = fresh.as_ref().map_or(d.images.len(), Vec::len);
+        let texts: Vec<&str> = std::iter::once(a.as_str()).chain(d.replies.iter().map(String::as_str)).collect();
+        if let Some(n) = images::dangling(&texts, count) {
+            return Err(bad(format!("{}; nothing was changed", images::dangling_message(n, count))));
+        }
+        a = images::place_unnamed(&a, &d.replies, count);
+        o = images::place_unnamed(&o, &d.replies, count);
+        let old = match &fresh {
+            Some(list) => std::mem::replace(&mut d.images, list.clone()),
+            None => vec![],
+        };
+        if a != agent {
+            d.push_version("agent", a.clone(), now_ms());
+        }
         d.agent_body = Some(a);
         d.body = o;
-        Ok::<_, ApiError>(d.body != d.agent_body.clone().unwrap_or_default())
-    })?;
-    Ok(Json(json!({ "ok": true, "owner_edits_kept": out })))
+        Ok::<_, ApiError>((d.body != d.agent_body.clone().unwrap_or_default(), old))
+    });
+    let (kept, old) = match out {
+        Ok(v) => v,
+        Err(e) => {
+            images::remove_files(fresh.as_deref().unwrap_or_default());
+            return Err(e);
+        }
+    };
+    images::remove_files(&old);
+    let mut v = json!({ "ok": true, "owner_edits_kept": kept });
+    if fresh.is_some() {
+        v["images"] = json!(app.db.read(|st| st.drafts.get(&id).map(|d| image_rows(&d.images)).unwrap_or_default()));
+    }
+    Ok(Json(v))
 }
 
 /// One reply of a `github_replies` draft replaced by the agent (EMB-212): its
@@ -2354,18 +2423,61 @@ async fn send_draft(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
         let accounts = Connectors::load()?.github_accounts();
         return send_github_replies(&app, &accounts, github::API, &d).await;
     }
-    let accounts = linear_accounts()?;
+    send_linear(&app, &linear_accounts()?, &d).await
+}
+
+async fn with_uploaded_images(accounts: &[crate::connectors::Account], d: &store::Draft) -> Result<(crate::connectors::Account, store::Draft), ApiError> {
+    let texts: Vec<&str> = std::iter::once(d.body.as_str()).chain(d.replies.iter().map(String::as_str)).collect();
+    if let Some(n) = images::dangling(&texts, d.images.len()) {
+        return Err(bad(format!("{}; fix the text and send again. Nothing was sent", images::dangling_message(n, d.images.len()))));
+    }
+    let mut bytes = vec![];
+    for img in &d.images {
+        let b = std::fs::read(&img.path)
+            .map_err(|e| bad(format!("image {} ({}): the desk's copy at {} cannot be read ({e}); nothing was sent", img.n, img.name, img.path)))?;
+        bytes.push(b);
+    }
+    let acct = match d.kind.as_str() {
+        "linear_comment" => linear::account_with_issue(accounts, d.issue_key.as_deref().unwrap_or_default()).await?,
+        _ => linear::account_with_team(accounts, d.team_key.as_deref().unwrap_or_default()).await?,
+    };
+    let mut urls = vec![];
+    for (img, b) in d.images.iter().zip(bytes) {
+        let url = linear::upload_image(acct, &img.name, &img.mime, b).await.map_err(|e| {
+            ApiError(StatusCode::BAD_GATEWAY, format!("image {} ({}) did not upload, so nothing was sent ({} of {} uploaded first): {e:#}", img.n, img.name, urls.len(), d.images.len()))
+        })?;
+        urls.push(url);
+    }
+    let filled = images::fill(&texts, &d.images, &urls);
+    let mut out = d.clone();
+    out.body = filled[0].clone();
+    out.replies = filled[1..].to_vec();
+    for (img, url) in out.images.iter_mut().zip(urls) {
+        img.asset_url = Some(url);
+    }
+    Ok((acct.clone(), out))
+}
+
+async fn send_linear(app: &Shared, accounts: &[crate::connectors::Account], d: &store::Draft) -> ApiResult {
+    let id = d.id.clone();
+    let (one, filled);
+    let (accounts, d) = if d.images.is_empty() || !takes_images(&d.kind) {
+        (accounts, d)
+    } else {
+        (one, filled) = with_uploaded_images(accounts, d).await?;
+        (std::slice::from_ref(&one), &filled)
+    };
     let key = d.issue_key.as_deref().unwrap_or_default();
     let mut comment_id = None;
     let url = match d.kind.as_str() {
         "linear_comment" => {
-            let (head, url) = send_thread(&app, &accounts, &d).await?;
+            let (head, url) = send_thread(app, accounts, d).await?;
             comment_id = Some(head);
             url
         }
         "linear_edit" => {
             if let Some(base) = &d.base {
-                let now = described(&linear::read_issue(&accounts, key, 0).await?);
+                let now = described(&linear::read_issue(accounts, key, 0).await?);
                 if &now != base {
                     return Err(ApiError(
                         StatusCode::CONFLICT,
@@ -2375,10 +2487,10 @@ async fn send_draft(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
             }
             let title = d.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
             let body = Some(d.body.as_str()).filter(|b| !b.trim().is_empty());
-            let url = linear::edit_issue(&accounts, key, title, body).await?;
+            let url = linear::edit_issue(accounts, key, title, body).await?;
             // The card shows the issue's title as Linear now has it.
             if title.is_some() {
-                if let Ok(Some(issue)) = linear::find_issue(&accounts, key, now_ms()).await {
+                if let Ok(Some(issue)) = linear::find_issue(accounts, key, now_ms()).await {
                     app.db.write(|st| {
                         for i in st.items.values_mut().filter(|i| i.issue.as_ref().is_some_and(|x| x.key == issue.key)) {
                             i.title = issue.title.clone();
@@ -2391,7 +2503,7 @@ async fn send_draft(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
         }
         _ => {
             let (key, url) = linear::create_issue(
-                &accounts,
+                accounts,
                 d.team_key.as_deref().unwrap_or_default(),
                 d.title.as_deref().unwrap_or_default(),
                 &d.body,
@@ -2400,7 +2512,7 @@ async fn send_draft(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
             .await?;
             // A standalone card the agent was on gains the issue it filed.
             if let Some(item) = d.item_id.clone() {
-                if let Ok(Some(issue)) = linear::find_issue(&accounts, &key, now_ms()).await {
+                if let Ok(Some(issue)) = linear::find_issue(accounts, &key, now_ms()).await {
                     app.db.write(|st| {
                         if let Some(i) = st.items.get_mut(&item).filter(|i| i.issue.is_none()) {
                             i.title = issue.title.clone();
@@ -2416,8 +2528,12 @@ async fn send_draft(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult {
         if let Some(x) = st.drafts.get_mut(&id) {
             x.status = "sent".into();
             x.url = Some(url.clone());
+            x.images = d.images.clone();
         }
     });
+    if !d.images.is_empty() {
+        images::remove_dir(app.db.dir(), &id);
+    }
     let mut v = json!({ "url": url });
     if let Some(c) = comment_id {
         v["comment_id"] = json!(c);
@@ -2441,8 +2557,12 @@ async fn send_thread(app: &Shared, accounts: &[crate::connectors::Account], d: &
                     x.body = reply.clone();
                     x.agent_body = Some(reply.clone());
                     x.replies = d.replies[n + 1..].to_vec();
+                    x.images.clear();
                 }
             });
+            if !d.images.is_empty() {
+                images::remove_dir(app.db.dir(), &d.id);
+            }
             return Err(ApiError(
                 StatusCode::BAD_GATEWAY,
                 format!("posted {} of {} comments on {key}; the rest stay as this draft, replying in the same thread: {e:#}", n + 1, d.replies.len() + 1),
@@ -2456,6 +2576,7 @@ async fn discard_draft(Ax(app): Ax<Shared>, Path(id): Path<String>) -> ApiResult
     app.db
         .write(|st| st.drafts.get_mut(&id).filter(|d| d.status == "open").map(|d| d.status = "discarded".into()))
         .ok_or_else(|| missing("no open draft with that id"))?;
+    images::remove_dir(app.db.dir(), &id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -4049,7 +4170,7 @@ mod tests {
             st.drafts.insert(id.into(), store::Draft {
                 id: id.into(), kind: "linear_comment".into(), issue_key: Some("ABC-1".into()), team_key: None,
                 title: None, body: "x".into(), item_id: None, created_ms: D0, status: status.into(), url: None,
-                project_id: None, reply_to: None, replies: vec![], base: None, repo: None, pr: None, gh_replies: vec![], agent_body: None, versions: vec![],
+                project_id: None, reply_to: None, replies: vec![], base: None, repo: None, pr: None, gh_replies: vec![], agent_body: None, versions: vec![], images: vec![],
             });
         }
         st.start_timer(&a, D0 + H, &UtcDays);
@@ -6263,7 +6384,7 @@ mod tests {
     }
 
     fn rev(section: Option<&str>, text: &str) -> Json<Revision> {
-        Json(Revision { comment_id: None, section: section.map(Into::into), text: text.into() })
+        Json(Revision { comment_id: None, section: section.map(Into::into), text: text.into(), images: None })
     }
 
     #[tokio::test]
@@ -6352,7 +6473,7 @@ mod tests {
 
     #[test]
     fn the_history_is_bounded_keeping_version_one_and_the_newest() {
-        let mut d = store::Draft { id: "d".into(), kind: "linear_comment".into(), issue_key: None, team_key: None, title: None, body: "b".into(), item_id: None, created_ms: 0, status: "open".into(), url: None, project_id: None, reply_to: None, replies: vec![], base: None, repo: None, pr: None, gh_replies: vec![], agent_body: None, versions: vec![] };
+        let mut d = store::Draft { id: "d".into(), kind: "linear_comment".into(), issue_key: None, team_key: None, title: None, body: "b".into(), item_id: None, created_ms: 0, status: "open".into(), url: None, project_id: None, reply_to: None, replies: vec![], base: None, repo: None, pr: None, gh_replies: vec![], agent_body: None, versions: vec![], images: vec![] };
         for i in 0..80 {
             d.push_version("agent", format!("t{i}"), i);
         }
@@ -6372,7 +6493,7 @@ mod tests {
     }
 
     fn rev_reply(comment_id: Option<u64>, text: &str) -> Json<Revision> {
-        Json(Revision { comment_id, section: None, text: text.into() })
+        Json(Revision { comment_id, section: None, text: text.into(), images: None })
     }
 
     #[tokio::test]
@@ -6416,6 +6537,269 @@ mod tests {
             let Err(ApiError(c, _)) = revise_draft(Ax(app.clone()), Path(id.clone()), r).await else { panic!("applied") };
             assert_eq!(c, StatusCode::BAD_REQUEST);
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[derive(Default, Clone)]
+    struct UploadLog {
+        uploads: Vec<Value>,
+        puts: Vec<(String, HashMap<String, String>, Vec<u8>)>,
+        comments: Vec<Value>,
+        issues: Vec<Value>,
+    }
+
+    fn snapshot(log: &Arc<Mutex<UploadLog>>) -> UploadLog {
+        log.lock().unwrap().clone()
+    }
+
+    async fn fake_linear_uploads(fail_put: &'static str) -> Arc<Mutex<UploadLog>> {
+        let log: Arc<Mutex<UploadLog>> = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (gql_log, put_log, put_base) = (log.clone(), log.clone(), base.clone());
+        let router = Router::new()
+            .route(
+                "/graphql",
+                post(move |Json(b): Json<Value>| {
+                    let log = gql_log.clone();
+                    let base = put_base.clone();
+                    async move {
+                        let q = b["query"].as_str().unwrap_or_default();
+                        let vars = b["variables"].clone();
+                        let mut l = log.lock().unwrap();
+                        if q.contains("fileUpload") {
+                            l.uploads.push(vars.clone());
+                            let n = l.uploads.len();
+                            let name = vars["name"].as_str().unwrap_or_default();
+                            return Json(json!({"data": {"fileUpload": {"success": true, "uploadFile": {
+                                "uploadUrl": format!("{base}/put/{n}/{name}"), "assetUrl": format!("https://uploads.linear.app/ws/asset-{n}"),
+                                "headers": [{"key": "x-goog-meta-desk", "value": "yes"}, {"key": "Content-Disposition", "value": "inline"}]}}}}));
+                        }
+                        if q.contains("commentCreate") {
+                            l.comments.push(vars["input"].clone());
+                            return Json(json!({"data": {"commentCreate": {"success": true, "comment": {"id": format!("c{}", l.comments.len()), "url": "https://linear.app/x/issue/ABC-1#c"}}}}));
+                        }
+                        if q.contains("issueCreate") {
+                            l.issues.push(vars.clone());
+                            return Json(json!({"data": {"issueCreate": {"success": true, "issue": {"identifier": "ABC-9", "url": "https://linear.app/x/issue/ABC-9"}}}}));
+                        }
+                        if q.contains("teams(") {
+                            let hit = vars["k"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("ABC"));
+                            return Json(json!({"data": {"teams": {"nodes": if hit { json!([{"id": "t1", "key": "ABC"}]) } else { json!([]) }}}}));
+                        }
+                        if vars["id"] == "ABC-1" {
+                            return Json(json!({"data": {"issue": {"id": "i1"}}}));
+                        }
+                        Json(json!({"errors": [{"message": "Entity not found: Issue"}]}))
+                    }
+                }),
+            )
+            .route(
+                "/put/{n}/{name}",
+                axum::routing::put(move |Path((_, name)): Path<(u32, String)>, headers: HeaderMap, body: axum::body::Bytes| {
+                    let log = put_log.clone();
+                    async move {
+                        let h = headers.iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
+                        log.lock().unwrap().puts.push((name.clone(), h, body.to_vec()));
+                        if name == fail_put {
+                            return StatusCode::FORBIDDEN;
+                        }
+                        StatusCode::OK
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, router).await.ok() });
+        crate::linear::TEST_URL.with(|u| *u.borrow_mut() = Some(format!("{base}/graphql")));
+        log
+    }
+
+    fn image_files(dir: &std::path::Path, names: &[&str]) -> Vec<std::path::PathBuf> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let p = dir.join(n);
+                let mut bytes = if n.ends_with(".jpg") { images::testing::JPEG.to_vec() } else { images::testing::PNG.to_vec() };
+                bytes.push(i as u8);
+                std::fs::write(&p, bytes).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    fn proposed(paths: &[std::path::PathBuf]) -> Value {
+        json!(paths.iter().map(|p| json!({"path": p})).collect::<Vec<_>>())
+    }
+
+    async fn made(app: &Shared, b: Value) -> Result<(String, Value), ApiError> {
+        let Json(v) = create_draft(Ax(app.clone()), HeaderMap::new(), Json(serde_json::from_value(b).unwrap())).await?;
+        Ok((v["draft_id"].as_str().unwrap().to_string(), v))
+    }
+
+    fn work_account() -> Vec<crate::connectors::Account> {
+        vec![crate::connectors::Account::new("work", "k")]
+    }
+
+    #[tokio::test]
+    async fn an_issue_draft_keeps_copies_of_its_images_and_its_send_uploads_each_then_files_them_inline() {
+        let (app, dir) = scratch_app();
+        let src = images::testing::scratch("issue");
+        let files = image_files(&src, &["rise.png", "fall.jpg", "idle.png"]);
+        let mut list = proposed(&files);
+        list[1]["alt"] = json!("falling [edge]");
+        let body = json!({"kind": "linear_issue", "team_key": "ABC", "title": "Ringing on the rail", "body": "Rising:\n{{image:1}}\n\nFalling:\n{{image:2}}", "images": list});
+        let (id, v) = made(&app, body).await.ok().expect("draft refused");
+        assert_eq!(v["images"].as_array().unwrap().iter().map(|i| i["placeholder"].as_str().unwrap()).collect::<Vec<_>>(), ["{{image:1}}", "{{image:2}}", "{{image:3}}"]);
+        let d = app.db.read(|st| st.drafts[&id].clone());
+        assert!(d.body.ends_with("{{image:2}}\n\n{{image:3}}"), "the image the text does not name is placed at the end: {}", d.body);
+        assert_eq!(d.agent_body.as_deref(), Some(d.body.as_str()));
+        for (img, src) in d.images.iter().zip(&files) {
+            assert!(img.path.starts_with(&*images::dir_of(app.db.dir(), &id).to_string_lossy()), "{}", img.path);
+            assert_eq!(std::fs::read(&img.path).unwrap(), std::fs::read(src).unwrap());
+        }
+        std::fs::remove_dir_all(&src).unwrap();
+        let log = fake_linear_uploads("").await;
+        let Ok(Json(sent)) = send_linear(&app, &work_account(), &d).await else { panic!("send failed") };
+        assert_eq!(sent["url"], "https://linear.app/x/issue/ABC-9");
+        let l = snapshot(&log);
+        let shapes: Vec<(String, String, u64)> =
+            l.uploads.iter().map(|u| (u["name"].as_str().unwrap().into(), u["ct"].as_str().unwrap().into(), u["size"].as_u64().unwrap())).collect();
+        assert_eq!(shapes, vec![("rise.png".into(), "image/png".into(), 17), ("fall.jpg".into(), "image/jpeg".into(), 11), ("idle.png".into(), "image/png".into(), 17)]);
+        assert_eq!(l.puts.len(), 3);
+        for (n, (name, h, bytes)) in l.puts.iter().enumerate() {
+            assert_eq!(name, &d.images[n].name);
+            assert_eq!(h.get("content-type").map(String::as_str), Some(d.images[n].mime.as_str()));
+            assert_eq!(h.get("cache-control").map(String::as_str), Some("public, max-age=31536000"));
+            assert_eq!(h.get("x-goog-meta-desk").map(String::as_str), Some("yes"));
+            assert_eq!(h.get("content-disposition").map(String::as_str), Some("inline"));
+            assert_eq!(bytes.len() as u64, d.images[n].size);
+        }
+        assert_eq!(l.issues.len(), 1);
+        assert_eq!(
+            l.issues[0]["d"].as_str().unwrap(),
+            "Rising:\n![rise.png](https://uploads.linear.app/ws/asset-1)\n\nFalling:\n![falling \\[edge\\]](https://uploads.linear.app/ws/asset-2)\n\n![idle.png](https://uploads.linear.app/ws/asset-3)"
+        );
+        let after = app.db.read(|st| st.drafts[&id].clone());
+        assert_eq!(after.status, "sent");
+        assert_eq!(after.body, d.body, "the draft keeps its text as the owner left it");
+        assert_eq!(after.images.iter().filter_map(|i| i.asset_url.as_deref()).collect::<Vec<_>>(), ["https://uploads.linear.app/ws/asset-1", "https://uploads.linear.app/ws/asset-2", "https://uploads.linear.app/ws/asset-3"]);
+        assert!(!images::dir_of(app.db.dir(), &id).exists(), "the copies go once sent");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_posts_nothing_and_the_draft_waits_with_its_images() {
+        let (app, dir) = scratch_app();
+        let src = images::testing::scratch("fail");
+        let files = image_files(&src, &["one.png", "two.png"]);
+        let (id, _) = made(&app, json!({"kind": "linear_comment", "issue_key": "ABC-1", "body": "{{image:2}} then {{image:1}}", "images": proposed(&files)})).await.ok().unwrap();
+        let d = app.db.read(|st| st.drafts[&id].clone());
+        let log = fake_linear_uploads("two.png").await;
+        let Err(ApiError(code, m)) = send_linear(&app, &work_account(), &d).await else { panic!("sent") };
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        assert!(m.contains("image 2 (two.png) did not upload, so nothing was sent") && m.contains("403"), "{m}");
+        let l = snapshot(&log);
+        assert_eq!(l.uploads.len(), 2);
+        assert!(l.comments.is_empty() && l.issues.is_empty(), "nothing is posted after a failed upload");
+        let after = app.db.read(|st| st.drafts[&id].clone());
+        assert_eq!((after.status.as_str(), after.images.len()), ("open", 2));
+        assert!(after.images.iter().all(|i| i.asset_url.is_none() && std::path::Path::new(&i.path).exists()));
+        let log = fake_linear_uploads("").await;
+        let Ok(Json(v)) = send_linear(&app, &work_account(), &after).await else { panic!("the retry failed") };
+        assert_eq!(v["comment_id"], "c1");
+        let l = snapshot(&log);
+        assert_eq!(l.comments[0]["body"], "![two.png](https://uploads.linear.app/ws/asset-2) then ![one.png](https://uploads.linear.app/ws/asset-1)");
+        assert_eq!(l.comments[0]["issueId"], "i1");
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_with_no_image_stops_the_send_before_any_upload_and_replies_carry_theirs() {
+        let (app, dir) = scratch_app();
+        let src = images::testing::scratch("thread");
+        let files = image_files(&src, &["a.png", "b.png"]);
+        let body = json!({"kind": "linear_comment", "issue_key": "ABC-1", "body": "head", "replies": ["see {{image:2}}"], "images": proposed(&files)});
+        let (id, _) = made(&app, body).await.ok().unwrap();
+        let d = app.db.read(|st| st.drafts[&id].clone());
+        assert_eq!(d.body, "head\n\n{{image:1}}", "image 2 is named by a reply, so only image 1 is placed");
+        let patch = serde_json::from_value(json!({"body": "head {{image:1}} {{image:3}}"})).unwrap();
+        let _ = patch_draft(Ax(app.clone()), Path(id.clone()), Json(patch)).await.ok().unwrap();
+        let edited = app.db.read(|st| st.drafts[&id].clone());
+        let log = fake_linear_uploads("").await;
+        let Err(ApiError(code, m)) = send_linear(&app, &work_account(), &edited).await else { panic!("sent") };
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(m.contains("{{image:3}}") && m.contains("2 images") && m.contains("Nothing was sent"), "{m}");
+        assert!(log.lock().unwrap().uploads.is_empty());
+        let patch = serde_json::from_value(json!({"body": "head only"})).unwrap();
+        let _ = patch_draft(Ax(app.clone()), Path(id.clone()), Json(patch)).await.ok().unwrap();
+        let edited = app.db.read(|st| st.drafts[&id].clone());
+        let Ok(_) = send_linear(&app, &work_account(), &edited).await else { panic!("send failed") };
+        let l = snapshot(&log);
+        assert_eq!(l.comments.len(), 2);
+        assert_eq!(l.comments[0]["body"], "head only\n\n![a.png](https://uploads.linear.app/ws/asset-1)", "an image whose placeholder the owner removed still goes, at the end");
+        assert_eq!(l.comments[1]["body"], "see ![b.png](https://uploads.linear.app/ws/asset-2)");
+        assert_eq!(l.comments[1]["parentId"], "c1");
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn images_are_refused_on_the_wrong_draft_or_file_and_a_refusal_keeps_nothing() {
+        let (app, dir) = scratch_app();
+        let src = images::testing::scratch("refuse");
+        let files = image_files(&src, &["a.png", "b.png"]);
+        let pdf = src.join("c.png");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        let refused = |r: Result<(String, Value), ApiError>| match r { Err(ApiError(c, m)) => (c, m), Ok(_) => panic!("accepted") };
+        let (c, m) = refused(made(&app, json!({"kind": "linear_edit", "issue_key": "ABC-1", "title": "t", "images": proposed(&files)})).await);
+        assert_eq!(c, StatusCode::BAD_REQUEST);
+        assert!(m.contains("only a comment or issue draft takes images"), "{m}");
+        let (_, m) = refused(made(&app, json!({"kind": "linear_comment", "issue_key": "ABC-1", "body": "{{image:3}}", "images": proposed(&files)})).await);
+        assert!(m.contains("{{image:3}}") && m.contains("2 images"), "{m}");
+        let (_, m) = refused(made(&app, json!({"kind": "linear_comment", "issue_key": "ABC-1", "body": "x", "images": proposed(&[files[0].clone(), pdf])})).await);
+        assert!(m.starts_with("image 2:") && m.contains("not a PNG"), "{m}");
+        let (_, m) = refused(made(&app, json!({"kind": "linear_comment", "issue_key": "ABC-1", "body": "x", "images": [{"path": "a.png"}]})).await);
+        assert!(m.contains("not an absolute path"), "{m}");
+        assert_eq!(app.db.read(|st| st.drafts.len()), 0);
+        assert!(!app.db.dir().join("draft-images").exists(), "a refused draft keeps no copy");
+        let (id, _) = made(&app, json!({"kind": "linear_comment", "issue_key": "ABC-1", "body": " ", "images": proposed(&files[..1])})).await.ok().expect("images alone make a comment");
+        assert_eq!(app.db.read(|st| st.drafts[&id].body.clone()), "{{image:1}}");
+        let _ = discard_draft(Ax(app.clone()), Path(id.clone())).await.ok().unwrap();
+        assert!(!images::dir_of(app.db.dir(), &id).exists(), "a discarded draft's copies go");
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_revision_keeps_the_images_unless_it_names_new_ones_and_never_leaves_a_placeholder_without_one() {
+        let (app, dir) = scratch_app();
+        let src = images::testing::scratch("revise");
+        let files = image_files(&src, &["a.png", "b.png", "c.png"]);
+        let (id, _) = made(&app, json!({"kind": "linear_issue", "team_key": "ABC", "title": "t", "body": "## Scope\n{{image:1}}\n\n## Notes\nnone", "images": proposed(&files[..2])})).await.ok().unwrap();
+        let before = app.db.read(|st| st.drafts[&id].clone());
+        let rev = |b: Value| revise_draft(Ax(app.clone()), Path(id.clone()), Json(serde_json::from_value(b).unwrap()));
+        let Ok(_) = rev(json!({"section": "Notes", "text": "ringing at 40 MHz"})).await else { panic!("refused") };
+        let kept = app.db.read(|st| st.drafts[&id].clone());
+        assert_eq!(kept.images, before.images, "a revision without images keeps them");
+        assert!(kept.body.ends_with("## Notes\nringing at 40 MHz\n\n{{image:2}}"), "a revision that drops a placeholder puts it back at the end: {}", kept.body);
+        let Err(ApiError(c, m)) = rev(json!({"images": proposed(&files[2..])})).await else { panic!("left a dangling placeholder") };
+        assert_eq!(c, StatusCode::BAD_REQUEST);
+        assert!(m.contains("{{image:2}}") && m.contains("nothing was changed"), "{m}");
+        let same = app.db.read(|st| st.drafts[&id].clone());
+        assert_eq!(same.images, before.images);
+        assert_eq!(std::fs::read_dir(images::dir_of(app.db.dir(), &id)).unwrap().count(), 2, "the refused revision's copies are gone");
+        let Ok(Json(v)) = rev(json!({"section": "Notes", "text": "see below", "images": proposed(&files[2..])})).await else { panic!("refused") };
+        assert_eq!(v["images"][0]["name"], "c.png");
+        let swapped = app.db.read(|st| st.drafts[&id].clone());
+        assert_eq!(swapped.images.len(), 1);
+        assert_eq!(swapped.images[0].name, "c.png");
+        assert!(before.images.iter().all(|i| !std::path::Path::new(&i.path).exists()), "the replaced images' copies go");
+        assert!(std::path::Path::new(&swapped.images[0].path).exists());
+        assert_eq!(swapped.agent_body.as_deref(), Some("## Scope\n{{image:1}}\n\n## Notes\nsee below"));
+        let Err(ApiError(_, m)) = rev(json!({"images": []})).await else { panic!("removing every image left a placeholder in the text") };
+        assert!(m.contains("{{image:1}}") && m.contains("no images"), "{m}");
+        std::fs::remove_dir_all(&src).ok();
         std::fs::remove_dir_all(dir).ok();
     }
 }

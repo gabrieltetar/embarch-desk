@@ -198,14 +198,31 @@ pub async fn access_token(acct: &Account) -> Result<String> {
 
 /// The raw reply body of one tool call; a refused token is renewed once.
 async fn post_tool(acct: &Account, tool: &str, args: Value) -> Result<String> {
+    post_rpc(acct, "tools/call", json!({ "name": tool, "arguments": &args }), tool).await
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SERVER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn endpoint() -> String {
+    #[cfg(test)]
+    if let Some(u) = TEST_SERVER.with(|u| u.borrow().clone()) {
+        return u;
+    }
+    format!("{SERVER}/mcp")
+}
+
+async fn post_rpc(acct: &Account, method: &str, params: Value, tool: &str) -> Result<String> {
     let mut tok = token(acct, false).await?;
     let mut renewed = false;
     loop {
         let resp = http()
-            .post(format!("{SERVER}/mcp"))
+            .post(endpoint())
             .bearer_auth(&tok)
             .header("Accept", "application/json, text/event-stream")
-            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": &args } }))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": &params }))
             .send()
             .await?;
         let status = resp.status();
@@ -678,6 +695,44 @@ pub async fn create_issue(acct: &Account, team_id: &str, title: &str, descriptio
     Ok((key.unwrap_or_default().to_string(), v["url"].as_str().unwrap_or_default().to_string()))
 }
 
+const UPLOAD_TOOL: &str = "preparefileupload";
+
+async fn upload_tool(acct: &Account) -> Result<Option<String>> {
+    let body = post_rpc(acct, "tools/list", json!({}), "tools/list").await?;
+    let v = rpc_answer(&body).ok_or_else(|| anyhow!("linear ({}): tools/list: no answer in the MCP reply", acct.label))?;
+    if let Some(e) = v.get("error") {
+        bail!("linear ({}): tools/list: {}", acct.label, e["message"].as_str().unwrap_or("error"));
+    }
+    Ok(v["result"]["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str())
+        .find(|n| n.replace('_', "").eq_ignore_ascii_case(UPLOAD_TOOL))
+        .map(str::to_string))
+}
+
+pub async fn upload_image(acct: &Account, name: &str, mime: &str, bytes: Vec<u8>) -> Result<String> {
+    let Some(tool) = upload_tool(acct).await? else {
+        bail!(
+            "linear ({}): this workspace is connected through Linear's MCP sign-in, and that server lists no file upload tool; \
+             connect the workspace with a Linear API key on the Desk tab to send images",
+            acct.label
+        );
+    };
+    let v = call(acct, &tool, json!({ "filename": name, "contentType": mime, "size": bytes.len() })).await?;
+    let req = v.get("uploadRequest").filter(|r| r.is_object()).unwrap_or(&v);
+    let put = req["url"].as_str().or(v["uploadUrl"].as_str());
+    let asset = v["assetUrl"].as_str().or(req["assetUrl"].as_str());
+    let (Some(put), Some(asset)) = (put, asset) else {
+        let keys = v.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        bail!("linear ({}): {tool} answered no upload URL or asset URL for {name} (its answer has: {keys})", acct.label);
+    };
+    let headers = crate::linear::header_pairs(&req["headers"]);
+    crate::linear::put_upload(&acct.label, put, mime, &headers, bytes).await?;
+    Ok(asset.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,5 +964,71 @@ mod tests {
     #[test]
     fn the_challenge_is_rfc_7636s_s256() {
         assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    fn signed_in() -> Account {
+        Account { label: "guest".into(), token: "tok".into(), mcp: Some(McpGrant { client_id: "c".into(), refresh_token: "r".into(), expires_ms: i64::MAX }) }
+    }
+
+    async fn fake_server(tools: &'static [&'static str]) -> std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> {
+        use axum::routing::{post, put};
+        use axum::{Json, Router};
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (rpc_seen, put_seen, put_base) = (seen.clone(), seen.clone(), base.clone());
+        let router = Router::new()
+            .route(
+                "/mcp",
+                post(move |Json(b): Json<Value>| {
+                    let seen = rpc_seen.clone();
+                    let base = put_base.clone();
+                    async move {
+                        seen.lock().unwrap().push((b["method"].as_str().unwrap_or_default().to_string(), b["params"].clone()));
+                        if b["method"] == "tools/list" {
+                            let list: Vec<Value> = tools.iter().map(|t| json!({ "name": t })).collect();
+                            return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": list } }));
+                        }
+                        let answer = json!({ "uploadRequest": { "url": format!("{base}/put"), "method": "PUT", "headers": { "x-goog-meta-x": "1" } },
+                            "assetUrl": "https://uploads.linear.app/ws/mcp-asset", "expiresInSeconds": 60 });
+                        Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": answer.to_string() }] } }))
+                    }
+                }),
+            )
+            .route(
+                "/put",
+                put(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let seen = put_seen.clone();
+                    async move {
+                        let h: serde_json::Map<String, Value> = headers.iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
+                        seen.lock().unwrap().push(("PUT".into(), json!({ "headers": h, "size": body.len() })));
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, router).await.ok() });
+        TEST_SERVER.with(|u| *u.borrow_mut() = Some(format!("{base}/mcp")));
+        seen
+    }
+
+    #[tokio::test]
+    async fn an_mcp_sign_in_uploads_through_the_servers_upload_tool_and_puts_the_bytes_with_its_headers() {
+        let seen = fake_server(&["get_issue", "prepare_file_upload"]).await;
+        let url = upload_image(&signed_in(), "scope.png", "image/png", vec![1, 2, 3]).await.unwrap();
+        assert_eq!(url, "https://uploads.linear.app/ws/mcp-asset");
+        let s = seen.lock().unwrap();
+        assert_eq!(s.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["tools/list", "tools/call", "PUT"]);
+        assert_eq!(s[1].1, json!({ "name": "prepare_file_upload", "arguments": { "filename": "scope.png", "contentType": "image/png", "size": 3 } }));
+        assert_eq!(s[2].1["headers"]["content-type"], "image/png");
+        assert_eq!(s[2].1["headers"]["x-goog-meta-x"], "1");
+        assert_eq!(s[2].1["size"], 3);
+    }
+
+    #[tokio::test]
+    async fn an_mcp_server_with_no_upload_tool_is_refused_naming_the_api_key_route() {
+        let seen = fake_server(&["get_issue", "save_comment"]).await;
+        let e = upload_image(&signed_in(), "scope.png", "image/png", vec![1]).await.unwrap_err().to_string();
+        assert!(e.contains("guest") && e.contains("no file upload tool") && e.contains("API key"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing but the tool list is asked");
     }
 }
